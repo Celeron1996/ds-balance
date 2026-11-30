@@ -108,9 +108,11 @@ esp_err_t i2c_exio_init(void)
     };
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_bus, &dev_cfg, &s_exio), TAG, "exio add failed");
 
-    /* All pins output, start low (touch/lcd reset asserted). */
+    /* All pins output. Keep the power-on default (high) for the SD card's
+     * EXIO3/EXIO4 (SD_CS / SD_D3); the LCD and touch resets are toggled
+     * explicitly later. The vendor Arduino demo also leaves them high. */
     exio_write_reg(0x03, 0x00); /* configuration: output */
-    exio_write_reg(TCA9554_OUTPUT_REG, 0x00);
+    exio_write_reg(TCA9554_OUTPUT_REG, 0xFF);
     vTaskDelay(pdMS_TO_TICKS(10));
 
     ESP_LOGI(TAG, "I2C0 ready (SCL=%d SDA=%d), TCA9554 configured", I2C0_SCL_GPIO, I2C0_SDA_GPIO);

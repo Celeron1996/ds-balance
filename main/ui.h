@@ -32,11 +32,17 @@ void ui_show_balance(void);
 void ui_balance_set_amount(const char *text);
 void ui_balance_set_wifi(bool connected); /* small icon: green wifi / gray wifi + red slash */
 void ui_balance_set_gif(ui_gif_t gif);
-/* Show the full-screen charge/expend still for about 2 seconds. The amount
- * field is intentionally NOT updated yet: when the still disappears the new
- * value slides in (up for charge, down for expend) and the matching scene
- * starts, so the balance change stays visible to the user. */
+/* Play the full-screen charge/expend GIF once, then the matching small GIF
+ * once. The amount field is updated while the small GIF plays, so the
+ * balance change stays visible to the user. */
 void ui_balance_flash_update(ui_gif_t gif, const char *amount_text);
+/* Close/reopen the GIF files around a web upload (no-op when not on the
+ * balance screen). */
+void ui_gifs_suspend(void);
+void ui_gifs_reload(void);
+/* True while a full-screen/special GIF scene is playing. The balance task
+ * uses this to avoid interrupting a scene with a routine refresh. */
+bool ui_balance_scene_active(void);
 /* Register a callback invoked from the LVGL task once a special scene
  * (charge/expend) finished its loop count. Use it to trigger a re-check. */
 void ui_set_special_gif_done_cb(void (*cb)(void));

@@ -1,10 +1,14 @@
 #include "webserver.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "app.h"
 #include "config_store.h"
@@ -13,6 +17,8 @@
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "sdcard.h"
+#include "ui.h"
 
 static const char *TAG = "webserver";
 
@@ -122,7 +128,7 @@ static esp_err_t send_page(httpd_req_t *req, const char *html)
 
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
-    static char page[3072];
+    static char page[8192];
     char ssid[64] = {0};
     char ssid_html[128] = {0};
 
@@ -144,6 +150,34 @@ static esp_err_t root_get_handler(httpd_req_t *req)
              "<button type=\"submit\" style=\"background:#DC2626;margin-top:10px\">Factory Reset</button></form>"
              "<div class=\"sub\" style=\"margin-top:16px\">The setup URL is shown at the bottom of the "
              "device screen. Factory reset clears the Wi-Fi settings and the API key.</div>"
+             "<h2 style=\"margin-top:26px\">Animated GIFs (optional)</h2>"
+             "<div class=\"sub\">Stored on the TF card. Each folder keeps one GIF; uploading replaces it. "
+             "If a file is missing, the corresponding animation is skipped. Recommended sizes: 132x132 for "
+             "the mascot GIFs, 240-360 px for the full-screen GIFs (smaller files play faster).</div>"
+             "<label>Normal (idle)</label><input type=\"file\" id=\"gif-normal\" accept=\"image/gif\">"
+             "<label>Balance decreased - full screen</label><input type=\"file\" id=\"gif-decrease-big\" accept=\"image/gif\">"
+             "<label>Balance decreased - mascot</label><input type=\"file\" id=\"gif-decrease\" accept=\"image/gif\">"
+             "<label>Balance increased - full screen</label><input type=\"file\" id=\"gif-increase-big\" accept=\"image/gif\">"
+             "<label>Balance increased - mascot</label><input type=\"file\" id=\"gif-increase\" accept=\"image/gif\">"
+             "<button type=\"button\" onclick=\"uploadGifs()\" style=\"background:#0EA5E9\">Upload selected GIFs</button>"
+             "<div id=\"gif-status\" class=\"sub\" style=\"margin-top:10px\"></div>"
+             "<script>"
+             "async function uploadGifs(){"
+             "const slots=[[\"normal\",\"Normal\"],[\"decrease-big\",\"Decrease full\"],[\"decrease\",\"Decrease mascot\"],"
+             "[\"increase-big\",\"Increase full\"],[\"increase\",\"Increase mascot\"]];"
+             "const out=[];"
+             "for(const [slot,label] of slots){"
+             "const input=document.getElementById(\"gif-\"+slot);"
+             "if(!input||!input.files||!input.files.length)continue;"
+             "try{"
+             "const resp=await fetch(\"/upload?slot=\"+encodeURIComponent(slot),{method:\"POST\",body:input.files[0]});"
+             "const text=await resp.text();"
+             "out.push(label+\": \"+(resp.ok?\"OK\":\"FAIL \"+text));"
+             "}catch(e){out.push(label+\": FAIL\");}"
+             "}"
+             "document.getElementById(\"gif-status\").textContent=out.length?out.join(\" | \"):\"No GIF files selected\";"
+             "}"
+             "</script>"
              "</div></body></html>",
              PAGE_HEAD, ssid_html);
     return send_page(req, page);
@@ -234,6 +268,137 @@ static esp_err_t reset_post_handler(httpd_req_t *req)
                        "The device restarts in setup mode.");
 }
 
+/* --------------------------- GIF file upload --------------------------- */
+
+#define GIF_UPLOAD_MAX_BYTES (8 * 1024 * 1024)
+
+static esp_err_t upload_error(httpd_req_t *req, const char *status, const char *msg)
+{
+    char body[160];
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    snprintf(body, sizeof(body), "{\"error\":\"%s\"}", msg);
+    return httpd_resp_sendstr(req, body);
+}
+
+static void delete_gifs_in_dir(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(d)) != NULL) {
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        const char *dot = strrchr(entry->d_name, '.');
+        if (dot == NULL || strcasecmp(dot, ".gif") != 0) {
+            continue;
+        }
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
+        if (remove(path) != 0) {
+            ESP_LOGW(TAG, "cannot remove %s (errno=%d)", path, errno);
+        }
+    }
+    closedir(d);
+}
+
+static esp_err_t upload_post_handler(httpd_req_t *req)
+{
+    char query[64];
+    char slot[24];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "slot", slot, sizeof(slot)) != ESP_OK) {
+        return upload_error(req, "400 Bad Request", "missing slot");
+    }
+    if (!sdcard_slot_valid(slot)) {
+        return upload_error(req, "400 Bad Request", "invalid slot");
+    }
+    if (!sdcard_mounted()) {
+        return upload_error(req, "503 Service Unavailable", "SD card not mounted");
+    }
+    if (req->content_len <= 0 || req->content_len > GIF_UPLOAD_MAX_BYTES) {
+        return upload_error(req, "400 Bad Request", "invalid file size");
+    }
+
+    char dir[80];
+    char tmp[96];
+    char final[96];
+    snprintf(dir, sizeof(dir), SDCARD_MOUNT_POINT "/%s", slot);
+    if (mkdir(dir, 0777) != 0 && errno != EEXIST) {
+        return upload_error(req, "500 Internal Server Error", "cannot create folder");
+    }
+    snprintf(tmp, sizeof(tmp), "%s/upload.tmp", dir);
+    snprintf(final, sizeof(final), "%s/animation.gif", dir);
+
+    /* Close the GIF files before replacing them on the card. */
+    ui_gifs_suspend();
+    remove(tmp);
+
+    FILE *f = fopen(tmp, "wb");
+    if (f == NULL) {
+        ui_gifs_reload();
+        return upload_error(req, "500 Internal Server Error", "cannot open file");
+    }
+
+    static uint8_t buf[4096];
+    size_t remaining = (size_t)req->content_len;
+    esp_err_t err = ESP_OK;
+    while (remaining > 0) {
+        size_t chunk = remaining > sizeof(buf) ? sizeof(buf) : remaining;
+        int r = httpd_req_recv(req, (char *)buf, chunk);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (r <= 0 || fwrite(buf, 1, r, f) != (size_t)r) {
+            err = ESP_FAIL;
+            break;
+        }
+        remaining -= (size_t)r;
+    }
+    fclose(f);
+    if (err != ESP_OK) {
+        remove(tmp);
+        ui_gifs_reload();
+        return upload_error(req, "500 Internal Server Error", "receive failed");
+    }
+
+    bool valid = false;
+    FILE *v = fopen(tmp, "rb");
+    if (v != NULL) {
+        char magic[6];
+        if (fread(magic, 1, sizeof(magic), v) == sizeof(magic)) {
+            valid = memcmp(magic, "GIF87a", 6) == 0 || memcmp(magic, "GIF89a", 6) == 0;
+        }
+        fclose(v);
+    }
+    if (!valid) {
+        remove(tmp);
+        ui_gifs_reload();
+        return upload_error(req, "400 Bad Request", "not a GIF file");
+    }
+
+    delete_gifs_in_dir(dir);
+    remove(final);
+    if (rename(tmp, final) != 0) {
+        remove(tmp);
+        ui_gifs_reload();
+        return upload_error(req, "500 Internal Server Error", "save failed");
+    }
+
+    ESP_LOGI(TAG, "GIF uploaded: %s (%d bytes)", final, (int)req->content_len);
+    ui_gifs_reload();
+
+    char body[96];
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    snprintf(body, sizeof(body), "{\"result\":\"ok\",\"slot\":\"%s\"}", slot);
+    return httpd_resp_sendstr(req, body);
+}
+
 /* Any unknown path (captive portal probes, favicon, ...) redirects to the
  * configuration page, which triggers the "sign in to network" popup on
  * Android/iOS. */
@@ -252,7 +417,7 @@ esp_err_t webserver_start(QueueHandle_t event_queue)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
-    cfg.max_uri_handlers = 5;
+    cfg.max_uri_handlers = 8;
     cfg.lru_purge_enable = true;
 
     ESP_ERROR_CHECK(httpd_start(&s_server, &cfg));
@@ -275,9 +440,16 @@ esp_err_t webserver_start(QueueHandle_t event_queue)
         .handler = reset_post_handler,
         .user_ctx = NULL,
     };
+    const httpd_uri_t uri_upload = {
+        .uri = "/upload",
+        .method = HTTP_POST,
+        .handler = upload_post_handler,
+        .user_ctx = NULL,
+    };
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_root));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_save));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_reset));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_upload));
     ESP_ERROR_CHECK(httpd_register_err_handler(s_server, HTTPD_404_NOT_FOUND, captive_redirect_handler));
 
     ESP_LOGI(TAG, "web server started");

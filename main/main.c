@@ -16,6 +16,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "ntp_time.h"
+#include "sdcard.h"
 #include "ui.h"
 #include "webserver.h"
 #include "wifi_mgr.h"
@@ -119,6 +120,12 @@ static void balance_task(void *arg)
     while (true) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(BALANCE_REFRESH_INTERVAL_MS));
 
+        /* Let a running full-screen/small GIF scene finish one full loop
+         * instead of cancelling it with a routine refresh. */
+        if (ui_balance_scene_active()) {
+            continue;
+        }
+
         if (!wifi_mgr_is_connected()) {
             ui_balance_set_api("Waiting for network...");
             continue;
@@ -140,6 +147,13 @@ static void balance_task(void *arg)
 
         balance_info_t info;
         balance_result_t r = balance_fetch(key, &info);
+
+        /* The HTTPS request may take several seconds; a GIF scene can start
+         * while it is in flight. Do not let this stale result cancel it. */
+        if (ui_balance_scene_active()) {
+            continue;
+        }
+
         if (r == BALANCE_OK) {
             char text[40];
             snprintf(text, sizeof(text), "%s %s", info.currency, info.total);
@@ -445,6 +459,7 @@ void app_main(void)
 {
     ESP_ERROR_CHECK(config_store_init());
     ESP_ERROR_CHECK(board_init());
+    sdcard_init(); /* optional: the animations are skipped if the card fails */
     ESP_ERROR_CHECK(display_init());
     ui_init();
 

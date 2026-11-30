@@ -3,6 +3,7 @@ idf_component_register(
         "main.c"
         "display.c"
         "board.c"
+        "sdcard.c"
         "i2c_exio.c"
         "cst816.c"
         "esp_lcd_touch.c"
@@ -17,11 +18,6 @@ idf_component_register(
     INCLUDE_DIRS
         "."
     EMBED_FILES
-        "deepseek_normal_frames.bin"
-        "deepseek_charge_frames.bin"
-        "deepseek_expend_frames.bin"
-        "deepseek_charge_big.bin"
-        "deepseek_expend_big.bin"
         "currency_cny.bin"
         "currency_usd.bin"
     EMBED_TXTFILES
@@ -41,4 +37,7 @@ idf_component_register(
         esp_lcd
         esp_adc
         esp_timer
+        fatfs
+        sdmmc
+        esp_driver_sdmmc
 )

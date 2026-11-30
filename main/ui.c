@@ -8,14 +8,16 @@
 
 #include "board.h"
 #include "esp_lvgl_port.h"
+#include "esp_log.h"
 #include "lvgl.h"
+#include "sdcard.h"
+
+static const char *TAG = "ui";
 
 #define COL_BG          lv_color_hex(0xFFFFFF) /* white page */
-#define COL_HEADER      lv_color_hex(0x2563EB) /* blue header bar */
-#define COL_ACCENT      lv_color_hex(0x2563EB) /* blue accent (ssid / url) */
+#define COL_ACCENT      lv_color_hex(0x2563EB) /* blue accent */
 #define COL_TEXT        lv_color_hex(0x1E293B) /* dark slate text */
 #define COL_DIM         lv_color_hex(0x64748B) /* secondary text */
-#define COL_HEADER_DIM  lv_color_hex(0xDBEAFE) /* light blue on header */
 #define COL_AMOUNT      lv_color_hex(0x1D4ED8) /* strong blue amount */
 #define COL_SPINNER_BG  lv_color_hex(0xDBEAFE) /* spinner track / button bg */
 #define COL_WIFI_OK     lv_color_hex(0x16A34A) /* green: connected */
@@ -23,32 +25,6 @@
 #define COL_WIFI_SLASH  lv_color_hex(0xDC2626) /* red slash on the off icon */
 #define COL_RESET_BG    lv_color_hex(0xFEE2E2)
 #define COL_RESET_FG    lv_color_hex(0xDC2626)
-
-/* DeepSeek mascot animations, pre-converted from the 500x500 GIFs to
- * 132x132 RGB565 frames living in flash (32 frames @ 30 ms each). */
-#define GIF_W          132
-#define GIF_H          132
-#define GIF_FRAMES     32
-#define GIF_PERIOD_MS  30
-#define GIF_SETS       3
-
-#define GIF_SPECIAL_LOOPS 4
-
-#define GIF_FLASH_MS   2000
-#define FLASH_W        360
-#define FLASH_H        360
-
-#define FLASH_SCALE_MIN  64
-#define FLASH_SCALE_MAX  256
-#define FLASH_GROW_MS    300
-#define FLASH_SHRINK_MS  250
-
-#define AMOUNT_DELAY_MS 500
-#define AMOUNT_SLIDE_PX 36
-#define AMOUNT_ANIM_MS  400
-
-extern const uint8_t deepseek_charge_big_bin_start[] asm("_binary_deepseek_charge_big_bin_start");
-extern const uint8_t deepseek_expend_big_bin_start[] asm("_binary_deepseek_expend_big_bin_start");
 
 /* Currency symbols rendered as small RGB565 icons (LVGL Montserrat has no
  * yuan glyph). Index 0 = CNY, 1 = USD. */
@@ -64,35 +40,20 @@ static const uint8_t *const s_currency_bin[2] = {
 };
 static lv_image_dsc_t s_currency_dsc[2];
 
-static const uint8_t *const s_flash_bin[2] = {
-    deepseek_charge_big_bin_start,
-    deepseek_expend_big_bin_start,
-};
-static lv_image_dsc_t s_flash_dsc[2];
-static lv_obj_t *s_flash;
-static lv_obj_t *s_flash_img;
-static lv_timer_t *s_flash_timer;
-static lv_timer_t *s_apply_timer;
-static char s_pending_amount[40];
-static ui_gif_t s_pending_gif;
-static bool s_pending_valid;
+/* GIF sizes: the small mascot box and the full-screen overlay. LVGL's
+ * LV_IMAGE_ALIGN_CONTAIN_DOWNSCALE fits any GIF size into the box. */
+#define GIF_SMALL_BOX 132
+#define GIF_BIG_BOX   360
 
-extern const uint8_t deepseek_normal_frames_bin_start[] asm("_binary_deepseek_normal_frames_bin_start");
-extern const uint8_t deepseek_charge_frames_bin_start[] asm("_binary_deepseek_charge_frames_bin_start");
-extern const uint8_t deepseek_expend_frames_bin_start[] asm("_binary_deepseek_expend_frames_bin_start");
+#define AMOUNT_SLIDE_PX 36
+#define AMOUNT_ANIM_MS  400
+#define AMOUNT_DELAY_MS 500
 
-static const uint8_t *const s_gif_bin[GIF_SETS] = {
-    deepseek_normal_frames_bin_start,
-    deepseek_charge_frames_bin_start,
-    deepseek_expend_frames_bin_start,
-};
-
-static lv_image_dsc_t s_gif_dsc[GIF_SETS][GIF_FRAMES];
-static lv_obj_t *s_gif_img;
-static uint32_t s_gif_frame;
-static uint8_t s_gif_set = UI_GIF_NORMAL;
-static uint8_t s_gif_loops;
-static void (*s_gif_done_cb)(void);
+typedef enum {
+    SCENE_IDLE = 0,
+    SCENE_BIG,
+    SCENE_SMALL,
+} scene_t;
 
 static lv_obj_t *s_conn_status;
 static lv_obj_t *s_amount;       /* flex row: currency icon + numeric label */
@@ -105,6 +66,28 @@ static lv_obj_t *s_url;
 static lv_obj_t *s_clock;
 static lv_obj_t *s_battery;
 
+/* GIF widgets loaded from the TF card (LVGL stdio FS, "S:/...") */
+static lv_obj_t *s_gif_small;
+static lv_obj_t *s_gif_big;
+static lv_obj_t *s_gif_big_overlay;
+
+static scene_t s_scene;
+static ui_gif_t s_scene_gif;
+static bool s_on_balance;
+static bool s_pending_valid;
+static char s_pending_amount[40];
+
+static char s_path_normal[300];
+static char s_path_big[300];
+static char s_path_small[300];
+
+static lv_timer_t *s_apply_timer;
+static lv_timer_t *s_scene_timer;
+static void (*s_scene_next)(void);
+static void (*s_gif_done_cb)(void);
+
+static void amount_apply_locked(const char *text, bool animate, bool up);
+
 static ui_action_cb_t s_refresh_cb;
 static ui_action_cb_t s_reset_cb;
 static lv_timer_t *s_reset_hold_timer;
@@ -116,8 +99,50 @@ void ui_set_action_cbs(ui_action_cb_t refresh, ui_action_cb_t factory_reset)
     s_reset_cb = factory_reset;
 }
 
+/* ------------------------- timer / scene helpers ------------------------- */
+
+static void cancel_apply_timer(void)
+{
+    if (s_apply_timer != NULL) {
+        lv_timer_delete(s_apply_timer);
+        s_apply_timer = NULL;
+    }
+}
+
+static void scene_timer_cb(lv_timer_t *timer)
+{
+    s_scene_timer = NULL;
+    void (*next)(void) = s_scene_next;
+    s_scene_next = NULL;
+    if (next != NULL) {
+        next();
+    }
+}
+
+static void cancel_scene_timer(void)
+{
+    if (s_scene_timer != NULL) {
+        lv_timer_delete(s_scene_timer);
+        s_scene_timer = NULL;
+    }
+    s_scene_next = NULL;
+}
+
+static void scene_schedule(void (*next)(void), uint32_t delay_ms)
+{
+    cancel_scene_timer();
+    s_scene_next = next;
+    s_scene_timer = lv_timer_create(scene_timer_cb, delay_ms, NULL);
+    lv_timer_set_repeat_count(s_scene_timer, 1);
+}
+
+/* ----------------------------- screen helpers ----------------------------- */
+
 static lv_obj_t *screen_prepare(void)
 {
+    cancel_apply_timer();
+    cancel_scene_timer();
+
     lv_obj_t *scr = lv_screen_active();
     lv_obj_clean(scr);
     lv_obj_set_style_bg_color(scr, COL_BG, LV_PART_MAIN);
@@ -134,36 +159,29 @@ static lv_obj_t *screen_prepare(void)
     s_url = NULL;
     s_clock = NULL;
     s_battery = NULL;
-    s_gif_img = NULL;
-    s_flash = NULL;
-    s_flash_img = NULL;
+    s_gif_small = NULL;
+    s_gif_big = NULL;
+    s_gif_big_overlay = NULL;
     s_reset_label = NULL;
-    if (s_flash_timer != NULL) {
-        lv_timer_delete(s_flash_timer);
-        s_flash_timer = NULL;
-    }
-    if (s_apply_timer != NULL) {
-        lv_timer_delete(s_apply_timer);
-        s_apply_timer = NULL;
-    }
+    s_scene = SCENE_IDLE;
+    s_on_balance = false;
+    s_pending_valid = false;
+
     if (s_reset_hold_timer != NULL) {
         lv_timer_delete(s_reset_hold_timer);
         s_reset_hold_timer = NULL;
     }
-    s_pending_valid = false;
     return scr;
 }
 
 /* The 1.85" panel is round: everything must stay inside the inscribed circle
- * (diameter 360). Titles and status text are therefore centered instead of
- * using a full-width header bar whose corners would be clipped. */
+ * (diameter 360). Titles are centered instead of using a full-width bar. */
 static lv_obj_t *make_title(lv_obj_t *scr, const char *title)
 {
     lv_obj_t *label = lv_label_create(scr);
     lv_label_set_text(label, title);
     lv_obj_set_style_text_font(label, &lv_font_montserrat_20, LV_PART_MAIN);
     lv_obj_set_style_text_color(label, COL_ACCENT, LV_PART_MAIN);
-    /* Keep the title low enough for the round bezel (top chord grows with y). */
     lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 26);
     return label;
 }
@@ -272,6 +290,174 @@ static lv_obj_t *make_reset_button(lv_obj_t *scr)
     return btn;
 }
 
+/* ------------------------------ currency ------------------------------ */
+
+static void currency_icons_init(void)
+{
+    static bool inited = false;
+    if (inited) {
+        return;
+    }
+    inited = true;
+
+    for (int i = 0; i < 2; i++) {
+        s_currency_dsc[i].header.magic = LV_IMAGE_HEADER_MAGIC;
+        s_currency_dsc[i].header.cf = LV_COLOR_FORMAT_RGB565;
+        s_currency_dsc[i].header.w = CURRENCY_W;
+        s_currency_dsc[i].header.h = CURRENCY_H;
+        s_currency_dsc[i].header.stride = CURRENCY_W * 2;
+        s_currency_dsc[i].data_size = CURRENCY_W * CURRENCY_H * 2;
+        s_currency_dsc[i].data = s_currency_bin[i];
+    }
+}
+
+/* ------------------------------ GIF scenes ------------------------------ */
+
+static const char *slot_for_gif(ui_gif_t gif, bool big)
+{
+    if (gif == UI_GIF_CHARGE) {
+        return big ? "increase-big" : "increase";
+    }
+    return big ? "decrease-big" : "decrease";
+}
+
+static bool gif_load(lv_obj_t *gif, const char *path, uint16_t box, int32_t loops)
+{
+    if (gif == NULL) {
+        return false;
+    }
+
+    /* lv_gif_set_src(NULL) resumes the internal timer before closing the
+     * decoder. Pausing right after the close prevents the timer from running
+     * GIF_playFrame on a closed handle (crash). A following set_src(path)
+     * resumes the timer again. */
+    lv_gif_set_src(gif, NULL);
+    lv_gif_pause(gif);
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+
+    lv_obj_set_size(gif, box, box);
+    lv_image_set_inner_align(gif, box == GIF_BIG_BOX ? LV_IMAGE_ALIGN_CONTAIN
+                                                     : LV_IMAGE_ALIGN_CONTAIN_DOWNSCALE);
+    lv_gif_set_loop_count(gif, loops);
+    lv_gif_set_src(gif, path);
+    if (!lv_gif_is_loaded(gif)) {
+        ESP_LOGW(TAG, "GIF load failed: %s", path);
+        lv_gif_set_src(gif, NULL);
+        lv_gif_pause(gif);
+        return false;
+    }
+    return true;
+}
+
+static void start_normal(void)
+{
+    if (!s_on_balance || s_gif_small == NULL) {
+        return;
+    }
+    if (s_path_normal[0] == '\0') {
+        sdcard_find_gif("normal", s_path_normal, sizeof(s_path_normal), NULL, 0);
+    }
+    lv_obj_set_hidden(s_gif_small, false);
+    if (!gif_load(s_gif_small, s_path_normal, GIF_SMALL_BOX, 0)) {
+        ESP_LOGW(TAG, "normal GIF unavailable (normal folder)");
+    } else {
+        ESP_LOGI(TAG, "normal GIF: %s", s_path_normal);
+    }
+}
+
+static void notify_special_done(void)
+{
+    if (s_gif_done_cb != NULL) {
+        s_gif_done_cb();
+    }
+}
+
+static void apply_pending_locked(void)
+{
+    if (s_pending_valid) {
+        s_pending_valid = false;
+        amount_apply_locked(s_pending_amount, true, s_scene_gif == UI_GIF_CHARGE);
+    }
+}
+
+static void apply_timer_cb(lv_timer_t *timer)
+{
+    s_apply_timer = NULL;
+    apply_pending_locked();
+}
+
+static void schedule_apply_locked(uint32_t delay_ms)
+{
+    cancel_apply_timer();
+    s_apply_timer = lv_timer_create(apply_timer_cb, delay_ms, NULL);
+    lv_timer_set_repeat_count(s_apply_timer, 1);
+}
+
+static void small_done(void)
+{
+    s_scene = SCENE_IDLE;
+    ESP_LOGI(TAG, "special scene finished");
+    start_normal();
+    notify_special_done();
+}
+
+static void start_small_scene(void)
+{
+    if (s_gif_big_overlay != NULL) {
+        lv_obj_set_hidden(s_gif_big_overlay, true);
+    }
+    if (s_gif_big != NULL) {
+        lv_gif_set_src(s_gif_big, NULL);
+        lv_gif_pause(s_gif_big);
+    }
+
+    if (s_gif_small == NULL) {
+        s_scene = SCENE_IDLE;
+        apply_pending_locked();
+        notify_special_done();
+        return;
+    }
+
+    lv_obj_set_hidden(s_gif_small, false);
+    if (gif_load(s_gif_small, s_path_small, GIF_SMALL_BOX, 1)) {
+        s_scene = SCENE_SMALL;
+        ESP_LOGI(TAG, "small GIF: %s", slot_for_gif(s_scene_gif, false));
+        schedule_apply_locked(AMOUNT_DELAY_MS);
+    } else {
+        ESP_LOGW(TAG, "special GIF unavailable (%s folder)", slot_for_gif(s_scene_gif, false));
+        s_scene = SCENE_IDLE;
+        start_normal();
+        apply_pending_locked();
+        notify_special_done();
+    }
+}
+
+static void big_done(void)
+{
+    s_scene = SCENE_IDLE;
+    if (s_gif_big_overlay != NULL) {
+        lv_obj_set_hidden(s_gif_big_overlay, true);
+    }
+    if (s_gif_big != NULL) {
+        lv_gif_set_src(s_gif_big, NULL);
+        lv_gif_pause(s_gif_big);
+    }
+    start_small_scene();
+}
+
+static void gif_ready_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target(e);
+    if (obj == s_gif_big && s_scene == SCENE_BIG) {
+        /* Do not change the source inside the GIF's own timer callback. */
+        scene_schedule(big_done, 30);
+    } else if (obj == s_gif_small && s_scene == SCENE_SMALL) {
+        scene_schedule(small_done, 30);
+    }
+}
+
 /* ------------------------------ screens ------------------------------ */
 
 void ui_show_setup(const char *ap_ssid, const char *url)
@@ -337,62 +523,12 @@ void ui_connecting_status(const char *fmt, ...)
     lvgl_port_unlock();
 }
 
-static void currency_icons_init(void)
-{
-    static bool inited = false;
-    if (inited) {
-        return;
-    }
-    inited = true;
-
-    for (int i = 0; i < 2; i++) {
-        s_currency_dsc[i].header.magic = LV_IMAGE_HEADER_MAGIC;
-        s_currency_dsc[i].header.cf = LV_COLOR_FORMAT_RGB565;
-        s_currency_dsc[i].header.w = CURRENCY_W;
-        s_currency_dsc[i].header.h = CURRENCY_H;
-        s_currency_dsc[i].header.stride = CURRENCY_W * 2;
-        s_currency_dsc[i].data_size = CURRENCY_W * CURRENCY_H * 2;
-        s_currency_dsc[i].data = s_currency_bin[i];
-    }
-}
-
-static void gif_frames_init(void)
-{
-    static bool inited = false;
-    if (inited) {
-        return;
-    }
-    inited = true;
-
-    const size_t frame_size = GIF_W * GIF_H * 2;
-    for (int s = 0; s < GIF_SETS; s++) {
-        for (int i = 0; i < GIF_FRAMES; i++) {
-            s_gif_dsc[s][i].header.magic = LV_IMAGE_HEADER_MAGIC;
-            s_gif_dsc[s][i].header.cf = LV_COLOR_FORMAT_RGB565;
-            s_gif_dsc[s][i].header.w = GIF_W;
-            s_gif_dsc[s][i].header.h = GIF_H;
-            s_gif_dsc[s][i].header.stride = GIF_W * 2;
-            s_gif_dsc[s][i].data_size = frame_size;
-            s_gif_dsc[s][i].data = s_gif_bin[s] + (size_t)i * frame_size;
-        }
-    }
-
-    for (int i = 0; i < 2; i++) {
-        s_flash_dsc[i].header.magic = LV_IMAGE_HEADER_MAGIC;
-        s_flash_dsc[i].header.cf = LV_COLOR_FORMAT_RGB565;
-        s_flash_dsc[i].header.w = FLASH_W;
-        s_flash_dsc[i].header.h = FLASH_H;
-        s_flash_dsc[i].header.stride = FLASH_W * 2;
-        s_flash_dsc[i].data_size = FLASH_W * FLASH_H * 2;
-        s_flash_dsc[i].data = s_flash_bin[i];
-    }
-}
-
 void ui_show_balance(void)
 {
     lvgl_port_lock(0);
 
     lv_obj_t *scr = screen_prepare();
+    s_on_balance = true;
     make_title(scr, "DeepSeek Balance");
 
     s_clock = lv_label_create(scr);
@@ -407,7 +543,6 @@ void ui_show_balance(void)
     lv_label_set_text(s_battery, "");
     lv_obj_align(s_battery, LV_ALIGN_TOP_MID, 0, 76);
 
-    /* amount row: currency symbol icon + numeric value, centered as a group */
     currency_icons_init();
     s_amount = lv_obj_create(scr);
     lv_obj_remove_style_all(s_amount);
@@ -429,17 +564,17 @@ void ui_show_balance(void)
     lv_obj_set_style_text_color(s_amount_text, COL_AMOUNT, LV_PART_MAIN);
     lv_label_set_text(s_amount_text, "--");
 
-    /* mascot animation, centered below the balance */
-    gif_frames_init();
-    s_gif_set = UI_GIF_NORMAL;
-    s_gif_frame = 0;
-    s_gif_loops = 0;
-    s_gif_img = lv_image_create(scr);
-    lv_image_set_src(s_gif_img, &s_gif_dsc[s_gif_set][0]);
-    lv_obj_align(s_gif_img, LV_ALIGN_TOP_MID, 0, 158);
-    lv_obj_set_clickable(s_gif_img, false);
+    /* small mascot GIF (normal / one-shot special) */
+    s_path_normal[0] = '\0';
+    s_gif_small = lv_gif_create(scr);
+    lv_obj_set_size(s_gif_small, GIF_SMALL_BOX, GIF_SMALL_BOX);
+    lv_image_set_inner_align(s_gif_small, LV_IMAGE_ALIGN_CONTAIN_DOWNSCALE);
+    lv_obj_align(s_gif_small, LV_ALIGN_TOP_MID, 0, 158);
+    lv_obj_set_clickable(s_gif_small, false);
+    lv_obj_add_event_cb(s_gif_small, gif_ready_cb, LV_EVENT_READY, NULL);
+    start_normal();
 
-    /* small Wi-Fi state icon, in the top status row (inside the round area) */
+    /* small Wi-Fi state icon */
     lv_obj_t *icon_box = lv_obj_create(scr);
     lv_obj_remove_style_all(icon_box);
     lv_obj_set_size(icon_box, 30, 30);
@@ -476,23 +611,27 @@ void ui_show_balance(void)
 
     make_refresh_button(scr);
 
-    /* full-screen flash overlay (hidden until the balance changes) */
-    s_flash = lv_obj_create(scr);
-    lv_obj_remove_style_all(s_flash);
-    lv_obj_set_size(s_flash, LV_PCT(100), LV_PCT(100));
-    lv_obj_align(s_flash, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_bg_color(s_flash, lv_color_white(), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_flash, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_scrollable(s_flash, false);
-    lv_obj_set_clickable(s_flash, false);
-    lv_obj_set_hidden(s_flash, true);
+    /* full-screen GIF overlay (hidden until the balance changes) */
+    s_gif_big_overlay = lv_obj_create(scr);
+    lv_obj_remove_style_all(s_gif_big_overlay);
+    lv_obj_set_size(s_gif_big_overlay, LV_PCT(100), LV_PCT(100));
+    lv_obj_align(s_gif_big_overlay, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(s_gif_big_overlay, lv_color_white(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_gif_big_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_scrollable(s_gif_big_overlay, false);
+    lv_obj_set_clickable(s_gif_big_overlay, false);
+    lv_obj_set_hidden(s_gif_big_overlay, true);
 
-    s_flash_img = lv_image_create(s_flash);
-    lv_image_set_src(s_flash_img, &s_flash_dsc[0]);
-    lv_obj_center(s_flash_img);
+    s_gif_big = lv_gif_create(s_gif_big_overlay);
+    lv_obj_set_size(s_gif_big, GIF_BIG_BOX, GIF_BIG_BOX);
+    lv_image_set_inner_align(s_gif_big, LV_IMAGE_ALIGN_CONTAIN_DOWNSCALE);
+    lv_obj_center(s_gif_big);
+    lv_obj_add_event_cb(s_gif_big, gif_ready_cb, LV_EVENT_READY, NULL);
 
     lvgl_port_unlock();
 }
+
+/* ------------------------------ amount ------------------------------ */
 
 static void set_label_text(lv_obj_t **label, const char *text)
 {
@@ -503,14 +642,14 @@ static void set_label_text(lv_obj_t **label, const char *text)
     lvgl_port_unlock();
 }
 
-/* Slide-in transition of the amount label. Runs inside the LVGL task (started
- * from the flash timer), so it must not take the port lock. */
+/* Slide-in transition of the amount row. Runs inside the LVGL task (started
+ * from the scene/apply timers), so it must not take the port lock. */
 static void amount_anim_exec(void *var, int32_t offset)
 {
-    lv_obj_t *label = (lv_obj_t *)var;
-    lv_obj_set_style_translate_y(label, offset, LV_PART_MAIN);
+    lv_obj_t *obj = (lv_obj_t *)var;
+    lv_obj_set_style_translate_y(obj, offset, LV_PART_MAIN);
     int32_t dist = offset < 0 ? -offset : offset;
-    lv_obj_set_style_opa(label, (lv_opa_t)(255 - (dist * 255) / AMOUNT_SLIDE_PX), LV_PART_MAIN);
+    lv_obj_set_style_opa(obj, (lv_opa_t)(255 - (dist * 255) / AMOUNT_SLIDE_PX), LV_PART_MAIN);
 }
 
 static void amount_apply_locked(const char *text, bool animate, bool up)
@@ -583,93 +722,40 @@ void ui_balance_set_wifi(bool connected)
     lvgl_port_unlock();
 }
 
-static void gif_set_locked(ui_gif_t gif)
+static void stop_scene_locked(void)
 {
-    if (s_gif_img == NULL || gif >= GIF_SETS) {
-        return;
+    cancel_apply_timer();
+    cancel_scene_timer();
+    s_scene = SCENE_IDLE;
+    s_pending_valid = false;
+    if (s_gif_big_overlay != NULL) {
+        lv_obj_set_hidden(s_gif_big_overlay, true);
     }
-    if (gif == UI_GIF_NORMAL && s_gif_set == UI_GIF_NORMAL) {
-        return;
+    if (s_gif_big != NULL) {
+        lv_gif_set_src(s_gif_big, NULL);
+        lv_gif_pause(s_gif_big);
     }
-    s_gif_set = (uint8_t)gif;
-    s_gif_frame = 0;
-    s_gif_loops = 0;
-    lv_image_set_src(s_gif_img, &s_gif_dsc[s_gif_set][0]);
+}
+
+bool ui_balance_scene_active(void)
+{
+    lvgl_port_lock(0);
+    bool active = s_scene != SCENE_IDLE;
+    lvgl_port_unlock();
+    return active;
 }
 
 void ui_balance_set_gif(ui_gif_t gif)
 {
-    lvgl_port_lock(0);
-    gif_set_locked(gif);
-    lvgl_port_unlock();
-}
-
-void ui_set_special_gif_done_cb(void (*cb)(void))
-{
-    s_gif_done_cb = cb;
-}
-
-static void apply_timer_cb(lv_timer_t *timer)
-{
-    s_apply_timer = NULL;
-    if (s_pending_valid) {
-        s_pending_valid = false;
-        amount_apply_locked(s_pending_amount, true, s_pending_gif == UI_GIF_CHARGE);
-    }
-}
-
-static void flash_scale_anim_cb(void *var, int32_t scale)
-{
-    lv_image_set_scale((lv_obj_t *)var, (uint32_t)scale);
-}
-
-static void schedule_apply_locked(void)
-{
-    if (s_apply_timer != NULL) {
-        lv_timer_delete(s_apply_timer);
-    }
-    s_apply_timer = lv_timer_create(apply_timer_cb, AMOUNT_DELAY_MS, NULL);
-    lv_timer_set_repeat_count(s_apply_timer, 1);
-}
-
-/* The shrink-out finished: hide the overlay, start the special scene right
- * away (no idle frame may show in between) and continue with the deferred
- * amount update after a pause. Runs inside the LVGL task. */
-static void flash_shrink_done_cb(lv_anim_t *anim)
-{
-    if (s_flash != NULL) {
-        lv_obj_set_hidden(s_flash, true);
-    }
-    if (s_flash_img != NULL) {
-        lv_image_set_scale(s_flash_img, FLASH_SCALE_MAX);
-    }
-    if (s_pending_valid) {
-        gif_set_locked(s_pending_gif);
-        schedule_apply_locked();
-    }
-}
-
-static void flash_timer_cb(lv_timer_t *timer)
-{
-    s_flash_timer = NULL;
-    if (s_flash_img == NULL) {
-        if (s_pending_valid) {
-            gif_set_locked(s_pending_gif);
-            schedule_apply_locked();
-        }
+    if (gif != UI_GIF_NORMAL) {
         return;
     }
-    lv_anim_delete(s_flash_img, NULL);
-
-    lv_anim_t anim;
-    lv_anim_init(&anim);
-    lv_anim_set_var(&anim, s_flash_img);
-    lv_anim_set_exec_cb(&anim, flash_scale_anim_cb);
-    lv_anim_set_values(&anim, FLASH_SCALE_MAX, FLASH_SCALE_MIN);
-    lv_anim_set_duration(&anim, FLASH_SHRINK_MS);
-    lv_anim_set_path_cb(&anim, lv_anim_path_ease_in);
-    lv_anim_set_completed_cb(&anim, flash_shrink_done_cb);
-    lv_anim_start(&anim);
+    lvgl_port_lock(0);
+    if (s_on_balance) {
+        stop_scene_locked();
+        start_normal();
+    }
+    lvgl_port_unlock();
 }
 
 void ui_balance_flash_update(ui_gif_t gif, const char *amount_text)
@@ -678,37 +764,43 @@ void ui_balance_flash_update(ui_gif_t gif, const char *amount_text)
         return;
     }
     lvgl_port_lock(0);
-    if (s_flash != NULL && s_flash_img != NULL && s_amount != NULL && amount_text != NULL) {
-        strlcpy(s_pending_amount, amount_text, sizeof(s_pending_amount));
-        s_pending_gif = gif;
-        s_pending_valid = true;
-
-        lv_anim_delete(s_flash_img, NULL);
-        lv_image_set_scale(s_flash_img, FLASH_SCALE_MIN);
-        lv_image_set_src(s_flash_img, &s_flash_dsc[gif == UI_GIF_CHARGE ? 0 : 1]);
-        lv_obj_move_foreground(s_flash);
-        lv_obj_set_hidden(s_flash, false);
-
-        lv_anim_t grow;
-        lv_anim_init(&grow);
-        lv_anim_set_var(&grow, s_flash_img);
-        lv_anim_set_exec_cb(&grow, flash_scale_anim_cb);
-        lv_anim_set_values(&grow, FLASH_SCALE_MIN, FLASH_SCALE_MAX);
-        lv_anim_set_duration(&grow, FLASH_GROW_MS);
-        lv_anim_set_path_cb(&grow, lv_anim_path_ease_out);
-        lv_anim_start(&grow);
-
-        if (s_flash_timer != NULL) {
-            lv_timer_delete(s_flash_timer);
-        }
-        if (s_apply_timer != NULL) {
-            lv_timer_delete(s_apply_timer);
-            s_apply_timer = NULL;
-        }
-        s_flash_timer = lv_timer_create(flash_timer_cb, GIF_FLASH_MS, NULL);
-        lv_timer_set_repeat_count(s_flash_timer, 1);
+    if (!s_on_balance || s_gif_small == NULL || s_gif_big == NULL || s_gif_big_overlay == NULL ||
+        amount_text == NULL) {
+        lvgl_port_unlock();
+        return;
     }
+
+    stop_scene_locked();
+    strlcpy(s_pending_amount, amount_text, sizeof(s_pending_amount));
+    s_pending_valid = true;
+    s_scene_gif = gif;
+
+    sdcard_find_gif(slot_for_gif(gif, true), s_path_big, sizeof(s_path_big), NULL, 0);
+    sdcard_find_gif(slot_for_gif(gif, false), s_path_small, sizeof(s_path_small), NULL, 0);
+
+    /* Hide/pause the mascot while the full-screen GIF is playing. */
+    if (s_path_big[0] != '\0') {
+        lv_obj_set_hidden(s_gif_small, true);
+        lv_gif_pause(s_gif_small);
+        lv_obj_set_hidden(s_gif_big_overlay, false);
+        lv_obj_move_foreground(s_gif_big_overlay);
+        if (gif_load(s_gif_big, s_path_big, GIF_BIG_BOX, 1)) {
+            s_scene = SCENE_BIG;
+            ESP_LOGI(TAG, "full-screen GIF: %s", slot_for_gif(gif, true));
+            lvgl_port_unlock();
+            return;
+        }
+        lv_obj_set_hidden(s_gif_big_overlay, true);
+    }
+
+    s_scene = SCENE_IDLE;
+    start_small_scene();
     lvgl_port_unlock();
+}
+
+void ui_set_special_gif_done_cb(void (*cb)(void))
+{
+    s_gif_done_cb = cb;
 }
 
 void ui_balance_set_api(const char *text)
@@ -734,31 +826,36 @@ void ui_balance_set_battery(float volts)
     lvgl_port_unlock();
 }
 
-static void gif_timer_cb(lv_timer_t *timer)
-{
-    if (s_gif_img == NULL) {
-        return;
-    }
-    if (s_gif_set != UI_GIF_NORMAL && s_gif_loops >= GIF_SPECIAL_LOOPS) {
-        return;
-    }
+/* ------------------------- GIF reload (web upload) ------------------------- */
 
-    if (s_gif_frame + 1 >= GIF_FRAMES) {
-        if (s_gif_set != UI_GIF_NORMAL) {
-            s_gif_loops++;
-            if (s_gif_loops >= GIF_SPECIAL_LOOPS) {
-                if (s_gif_done_cb != NULL) {
-                    s_gif_done_cb();
-                }
-                return;
-            }
-        }
-        s_gif_frame = 0;
-    } else {
-        s_gif_frame++;
+void ui_gifs_suspend(void)
+{
+    lvgl_port_lock(0);
+    stop_scene_locked();
+    if (s_gif_small != NULL) {
+        lv_gif_set_src(s_gif_small, NULL);
+        lv_gif_pause(s_gif_small);
     }
-    lv_image_set_src(s_gif_img, &s_gif_dsc[s_gif_set][s_gif_frame]);
+    if (s_gif_big != NULL) {
+        lv_gif_set_src(s_gif_big, NULL);
+        lv_gif_pause(s_gif_big);
+    }
+    s_path_normal[0] = '\0';
+    lvgl_port_unlock();
 }
+
+void ui_gifs_reload(void)
+{
+    lvgl_port_lock(0);
+    if (s_on_balance) {
+        stop_scene_locked();
+        s_path_normal[0] = '\0';
+        start_normal();
+    }
+    lvgl_port_unlock();
+}
+
+/* ------------------------------ timers ------------------------------ */
 
 static void clock_timer_cb(lv_timer_t *timer)
 {
@@ -776,7 +873,6 @@ static void clock_timer_cb(lv_timer_t *timer)
         }
     }
 
-    /* refresh the battery indicator every 5 seconds */
     if (s_battery != NULL && (tick++ % 5) == 0) {
         float volts = board_battery_voltage();
         if (volts > 2.5f) {
@@ -790,5 +886,4 @@ static void clock_timer_cb(lv_timer_t *timer)
 void ui_init(void)
 {
     lv_timer_create(clock_timer_cb, 1000, NULL);
-    lv_timer_create(gif_timer_cb, GIF_PERIOD_MS, NULL);
 }

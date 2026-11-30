@@ -10,6 +10,10 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
+# GIF decoding is CPU-bound: build with -O2 instead of the debug default (-Og)
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# CONFIG_COMPILER_OPTIMIZATION_DEBUG is not set
+
 # The board is connected through the native USB Serial/JTAG port (COM5)
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 
@@ -41,6 +45,20 @@ CONFIG_LV_FONT_MONTSERRAT_48=y
 CONFIG_LV_USE_CLIB_MALLOC=y
 CONFIG_LV_USE_CLIB_STRING=y
 CONFIG_LV_USE_CLIB_SPRINTF=y
+
+# GIF animations are read from the TF card through the stdio FS ("S:/...")
+CONFIG_LV_USE_GIF=y
+CONFIG_LV_GIF_MAX_WIDTH=1024
+CONFIG_LV_GIF_MAX_HEIGHT=1024
+# CONFIG_LV_GIF_CACHE_DECODE_DATA is not set
+CONFIG_LV_USE_FS_STDIO=y
+CONFIG_LV_FS_STDIO_LETTER=83
+CONFIG_LV_FS_STDIO_PATH="/sdcard"
+CONFIG_LV_FS_STDIO_CACHE_SIZE=0
+
+# FATFS: long file names are required for the GIF folders/files
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
 
 # NTP: two servers (ntp.aliyun.com + pool.ntp.org)
 CONFIG_LWIP_SNTP_MAX_SERVERS=2
