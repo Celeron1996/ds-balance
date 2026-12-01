@@ -5,6 +5,9 @@
 
 #include "esp_err.h"
 
+/* Must match the OTA slot size in partitions.csv (currently 7 MB). */
+#define OTA_IMAGE_MAX_BYTES (7u * 1024u * 1024u)
+
 #ifdef __cplusplus
 extern "C" {
 #endif

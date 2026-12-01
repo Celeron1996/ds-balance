@@ -37,7 +37,7 @@ esp_err_t ota_apply_begin(size_t image_size)
         s_restart_gen++;
         s_restart_cancelable = false;
     }
-    if (image_size == 0 || image_size > 4 * 1024 * 1024) {
+    if (image_size == 0 || image_size > OTA_IMAGE_MAX_BYTES) {
         return ESP_ERR_INVALID_SIZE;
     }
 

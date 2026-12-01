@@ -111,7 +111,7 @@ idf.py -p COM5 monitor        # 退出：Ctrl + ]
 ```
 ds-balance/
 ├── CMakeLists.txt              project(ds-balance)
-├── partitions.csv              nvs / otadata / phy_init / ota_0(4MB) / ota_1(4MB)
+├── partitions.csv              nvs / otadata / phy_init / ota_0(7MB) / ota_1(7MB)
 ├── sdkconfig.defaults          S3 / 16MB flash / 8MB octal PSRAM / LVGL GIF+FS / FATFS LFN / TLS / OTA rollback
 ├── dependencies.lock           LVGL 9.6.0~1 + esp_lvgl_port 2.9.2
 ├── managed_components/         LVGL / esp_lvgl_port（从参考工程缓存复制，勿提交 git）
@@ -263,8 +263,8 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 
 ### OTA 固件更新
 
-- 分区：`otadata` 0xf000/8KB；`ota_0` 0x20000/4MB；`ota_1` 0x420000/4MB。
-- 配置页底部 “Firmware Update” 上传 `build/ds-balance.bin`（≤4MB），`POST /ota`。
+- 分区：`otadata` 0xf000/8KB；`ota_0` 0x20000/7MB；`ota_1` 0x720000/7MB。
+- 配置页底部 “Firmware Update” 上传 `build/ds-balance.bin`（≤7MB），`POST /ota`。
   设备先校验首字节 `0xE9`，再流式写入非活动分区；`esp_ota_end()` 校验镜像，
   并比较 app description 的 `project_name` 与运行固件一致，然后切换启动分区并重启。
   镜像失败不会改变启动分区，4 秒后自动重启回原固件。
@@ -278,9 +278,9 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
   HTTP 返回 500，4 秒后重启回原分区。
 - 坏镜像/非 ESP 镜像：首字节不是 `0xE9` 或 `esp_ota_end()` 校验失败 → HTTP 500，
   启动分区不变；实测上传文本文件返回 500，重启后仍运行原分区。
-- **首次从旧的 8MB factory 分区表升级必须用 USB 烧录一次**（`idf.py -p COM5 flash`），
-  会自动写入新 bootloader、partition table、`ota_data_initial.bin` 和 ota_0；
-  NVS 在 0x9000 不受影响，Wi-Fi/API Key 保留。之后才能用网页 OTA。
+- **修改分区表后必须用 USB 完整烧录一次**（`idf.py -p COM5 flash`），
+  会自动写入 bootloader、partition table、`ota_data_initial.bin` 和 ota_0；
+  NVS 在 0x9000 不受影响，Wi-Fi/API Key 保留。网页 OTA 只更新 app，不能修改分区表。
 - 更新过程会关闭当前 GIF/界面并显示 “Firmware Update” 全屏进度页；期间余额任务暂停。
 - 注意：`/ota` 与配置页一样没有认证，仅应在可信局域网使用。
 
@@ -377,11 +377,11 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
     给 UI/时钟/加载动画 60Hz 上限（面板 60Hz）。`sdcard_init()` 先试 1-bit 40MHz，
     失败后自动用 20MHz 重试；运行中卡未挂载时每 60s 重试，网页上传前也会重试一次。
     若换卡后 20MHz 仍出现 CRC/挂载错误，再降低 `mount_card()` 的频率。
-22. **OTA 分区表切换后必须完整重烧一次。** 旧固件是 8MB factory @0x10000，新表把
-    `otadata` 放到 0xf000、`ota_0` 放到 0x20000。首次升级必须用 USB 执行
-    `idf.py -p COM5 flash`，它会写入新 bootloader、partition table、
-    `ota_data_initial.bin` 和 ota_0；NVS 在 0x9000 不受影响，Wi-Fi/API Key 保留。
-    不要只烧 app 而沿用旧分区表；网页 OTA 只在已经烧过新分区表的设备上可用。
+22. **OTA 分区表切换后必须完整重烧一次。** 旧固件是 8MB factory @0x10000；当前表
+    `otadata` 位于 0xf000、`ota_0` 位于 0x20000、`ota_1` 位于 0x720000，两个槽各 7MB。
+    每次修改分区表后必须用 USB 执行 `idf.py -p COM5 flash`，它会写入 bootloader、
+    partition table、`ota_data_initial.bin` 和 ota_0；NVS 在 0x9000 不受影响，
+    Wi-Fi/API Key 保留。不要只烧 app 而沿用旧分区表；网页 OTA 不能更新分区表。
     若首次启动异常，可先 `idf.py -p COM5 erase-flash`（会清 NVS）再烧。
 23. **OTA 慢先看 TCP 窗口和 Wi-Fi，不要先怀疑 flash。** 默认 `LWIP_TCP_WND_DEFAULT=5760`
     在 2.4GHz/RTT 下把 1.63MB 上传限制到约 15KB/s（实测 118s）；改成 32768 后约 70s。
@@ -393,7 +393,14 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 
 ## 7. 当前验证状态（2026-12-02）
 
-- `idf.py build` 成功；app 大小 `0x1975e0` ≈ 1.63 MB；4 MB OTA 槽剩余约 60%。
+- `idf.py build` 成功；app 大小 `0x1975e0` ≈ 1.59 MiB；7 MB OTA 槽剩余约 77%。
+- **2026-12-02 OTA 分区扩大**：`ota_0` 0x20000 起 7MB，`ota_1` 0x720000 起 7MB；
+  `0xE20000~0xFFFFFF` 剩余 1.875MB 未分配。网页 `/ota` 上限同步改为 7MB。
+  此变更必须 USB 完整烧录一次（网页 OTA 不能改分区表）。
+- 新分区表已用 `idf.py -p COM5 flash` 烧录，esptool 校验通过；从 Flash 读回确认
+  `ota_0`/`ota_1` 均为 `0x700000`（7168 KiB）。启动日志：
+  `Loaded app from partition at offset 0x20000`、`running partition: ota_0`、
+  `running firmware marked valid`；Wi-Fi 正常重连。
 - 性能优化已落地：LVGL 刷新 16ms（UI 60Hz）、SD 40MHz 优先（失败回退 20MHz）、
   AnimatedGIF Turbo 补丁、大图 widget RGB565。实测大图一轮约 **4.5s**（原 5.9s）、
   小图约 **1.1s**、normal 约 30fps；大图剩余瓶颈仍是软件 GIF 解码/LVGL 图像绘制，
@@ -436,7 +443,7 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 ### 本次变更（2026-12-01，构建已验证，硬件待验证）
 
 - GIF 上传改为**原子替换**：新文件结构校验通过、旧文件备份后才切换；失败自动恢复。
-- OTA：`otadata` + `ota_0`/`ota_1` 各 4 MB；网页 `/ota` 流式上传、镜像校验、
+- OTA：`otadata` + `ota_0`/`ota_1` 各 7 MB（2026-12-02 由 4 MB 扩大）；网页 `/ota` 流式上传、镜像校验、
   `project_name` 校验、启动分区切换、rollback 确认；OTA 全屏进度页；固件版本 1.1.0。
 - SD：40 MHz 挂载失败自动回退 20 MHz；运行中未挂载每 60 s 重试；网页上传前重试。
 - 构建钩子：`tools/apply_gif_turbo_patch.py --check --warn` 每次构建检查哈希和 LVGL 版本。

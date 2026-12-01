@@ -246,7 +246,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
              "}"
              "</script>"
              "<h2 style=\"margin-top:26px\">Firmware Update</h2>"
-             "<div class=\"sub\">Upload a compiled ds-balance firmware image (.bin, max 4 MB). "
+             "<div class=\"sub\">Upload a compiled ds-balance firmware image (.bin, max 7 MB). "
              "The device verifies the image, switches the boot partition and restarts. "
              "Do not power off while the update is running.</div>"
              "<label>Firmware image</label>"
@@ -267,7 +267,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
              "if(!input.files||!input.files.length){status.textContent=\"No firmware file selected\";"
              "status.style.color=\"#DC2626\";return;}"
              "const f=input.files[0];"
-             "if(f.size>4*1024*1024){status.textContent=\"File is too large (max 4 MB)\";"
+             "if(f.size>7*1024*1024){status.textContent=\"File is too large (max 7 MB)\";"
              "status.style.color=\"#DC2626\";return;}"
              "if(!confirm(\"Upload \"+f.name+\" (\"+Math.round(f.size/1024)+\" KB)? "
              "The device restarts after the update.\"))return;"
@@ -733,7 +733,7 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
 
 /* --------------------------- firmware update --------------------------- */
 
-#define OTA_HTTP_MAX_BYTES (4 * 1024 * 1024)
+#define OTA_HTTP_MAX_BYTES OTA_IMAGE_MAX_BYTES
 
 static esp_err_t ota_failed(httpd_req_t *req, esp_err_t err, const char *detail)
 {
