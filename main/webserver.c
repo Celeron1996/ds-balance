@@ -12,11 +12,14 @@
 
 #include "app.h"
 #include "config_store.h"
+#include "esp_app_desc.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_wifi.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "ota.h"
 #include "sdcard.h"
 #include "ui.h"
 
@@ -131,10 +134,11 @@ static esp_err_t send_page(httpd_req_t *req, const char *html)
 
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
-    static char page[8192];
+    static char page[12288];
     char ssid[64] = {0};
     char ssid_html[128] = {0};
     char saved_key[160] = {0};
+    char fw_html[192] = {0};
     bool has_wifi = config_store_has_wifi();
     bool has_key = config_store_get_api_key(saved_key, sizeof(saved_key)) == ESP_OK && saved_key[0] != '\0';
 
@@ -142,6 +146,11 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         config_store_get_wifi(ssid, sizeof(ssid), NULL, 0);
     }
     html_escape(ssid, ssid_html, sizeof(ssid_html));
+
+    const esp_app_desc_t *app = esp_app_get_description();
+    snprintf(fw_html, sizeof(fw_html),
+             "<div class=\"sub\" style=\"margin-top:-8px\">Firmware %s &middot; %s %s</div>",
+             app->version, app->date, app->time);
 
     const char *saved_hint = (has_wifi || has_key)
         ? "<div class=\"sub\" style=\"color:#0F766E\">Saved configuration found. Leave the Wi-Fi name, password, or API key empty to keep the saved value.</div>"
@@ -161,6 +170,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
     snprintf(page, sizeof(page),
              "%s<h2>DeepSeek Balance</h2>"
              "<div class=\"sub\">The device will connect to Wi-Fi and show your balance</div>"
+             "%s"
              "%s%s"
              "<form method=\"POST\" action=\"/save\">"
              "<label>Wi-Fi name (SSID)</label>"
@@ -235,8 +245,54 @@ static esp_err_t root_get_handler(httpd_req_t *req)
              "setTimeout(function(){wrap.style.display=\"none\";bar.style.width=\"0%%\";},900);"
              "}"
              "</script>"
+             "<h2 style=\"margin-top:26px\">Firmware Update</h2>"
+             "<div class=\"sub\">Upload a compiled ds-balance firmware image (.bin, max 4 MB). "
+             "The device verifies the image, switches the boot partition and restarts. "
+             "Do not power off while the update is running.</div>"
+             "<label>Firmware image</label>"
+             "<input type=\"file\" id=\"fw-file\" accept=\".bin,application/octet-stream\">"
+             "<button type=\"button\" id=\"fw-upload-btn\" onclick=\"uploadFirmware()\" "
+             "style=\"background:#7C3AED\">Update Firmware</button>"
+             "<div id=\"fw-progress-wrap\" class=\"progress\"><div id=\"fw-progress\"></div></div>"
+             "<div id=\"fw-status\" class=\"sub\" style=\"margin-top:10px\"></div>"
+             "<script>"
+             "function fwErrorText(xhr){try{return JSON.parse(xhr.responseText).error||xhr.responseText;}"
+             "catch(e){return xhr.responseText||(\"HTTP \"+xhr.status);}}"
+             "function uploadFirmware(){"
+             "const input=document.getElementById(\"fw-file\");"
+             "const status=document.getElementById(\"fw-status\");"
+             "const wrap=document.getElementById(\"fw-progress-wrap\");"
+             "const bar=document.getElementById(\"fw-progress\");"
+             "const btn=document.getElementById(\"fw-upload-btn\");"
+             "if(!input.files||!input.files.length){status.textContent=\"No firmware file selected\";"
+             "status.style.color=\"#DC2626\";return;}"
+             "const f=input.files[0];"
+             "if(f.size>4*1024*1024){status.textContent=\"File is too large (max 4 MB)\";"
+             "status.style.color=\"#DC2626\";return;}"
+             "if(!confirm(\"Upload \"+f.name+\" (\"+Math.round(f.size/1024)+\" KB)? "
+             "The device restarts after the update.\"))return;"
+             "btn.disabled=true;btn.textContent=\"Updating...\";wrap.style.display=\"block\";"
+             "bar.style.width=\"0%%\";status.style.color=\"#0F766E\";"
+             "status.textContent=\"Uploading firmware (0%%)...\";"
+             "const xhr=new XMLHttpRequest();"
+             "xhr.open(\"POST\",\"/ota\");"
+             "xhr.setRequestHeader(\"Content-Type\",\"application/octet-stream\");"
+             "xhr.upload.onprogress=function(ev){if(ev.lengthComputable){"
+             "const p=Math.round(ev.loaded/ev.total*100);bar.style.width=p+\"%%\";"
+             "status.textContent=\"Uploading firmware (\"+p+\"%%)...\";}};"
+             "xhr.onload=function(){if(xhr.status>=200&&xhr.status<300){bar.style.width=\"100%%\";"
+             "status.style.color=\"#0F766E\";"
+             "status.textContent=\"Update accepted. The device is restarting; reload this page in about 15 seconds.\";}"
+             "else{status.style.color=\"#DC2626\";status.textContent=\"Update failed: \"+fwErrorText(xhr);"
+             "btn.disabled=false;btn.textContent=\"Update Firmware\";wrap.style.display=\"none\";}};"
+             "xhr.onerror=function(){status.style.color=\"#DC2626\";"
+             "status.textContent=\"Upload failed: network error\";btn.disabled=false;"
+             "btn.textContent=\"Update Firmware\";wrap.style.display=\"none\";};"
+             "xhr.send(f);"
+             "}"
+             "</script>"
              "</div></body></html>",
-             PAGE_HEAD, saved_hint, req_hint, ssid_html, pass_ph, key_ph);
+             PAGE_HEAD, fw_html, saved_hint, req_hint, ssid_html, pass_ph, key_ph);
     return send_page(req, page);
 }
 
@@ -410,6 +466,131 @@ static esp_err_t upload_error(httpd_req_t *req, const char *status, const char *
     return httpd_resp_sendstr(req, body);
 }
 
+static bool has_gif_ext(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    return dot != NULL && strcasecmp(dot, ".gif") == 0;
+}
+
+/* Basic structural validation: GIF header, global color table, at least one
+ * image descriptor, balanced data sub-blocks and the trailer. The LZW stream
+ * itself is not decoded, but truncated or non-GIF uploads are rejected. */
+static bool gif_file_valid(const char *path, size_t file_size)
+{
+    if (file_size < 14) {
+        return false;
+    }
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return false;
+    }
+
+    bool ok = false;
+    unsigned char hdr[13];
+    if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr)) {
+        goto out;
+    }
+    if (memcmp(hdr, "GIF87a", 6) != 0 && memcmp(hdr, "GIF89a", 6) != 0) {
+        goto out;
+    }
+
+    if (hdr[10] & 0x80) {
+        size_t gct = 3u * (1u << ((hdr[10] & 0x07) + 1));
+        if (fseek(f, (long)gct, SEEK_CUR) != 0) {
+            goto out;
+        }
+    }
+
+    bool image = false;
+    while (true) {
+        int c = fgetc(f);
+        if (c == 0x3B) { /* trailer */
+            ok = image;
+            break;
+        }
+        if (c == 0x2C) { /* image descriptor */
+            unsigned char d[9];
+            if (fread(d, 1, sizeof(d), f) != sizeof(d)) {
+                break;
+            }
+            if (d[8] & 0x80) {
+                size_t lct = 3u * (1u << ((d[8] & 0x07) + 1));
+                if (fseek(f, (long)lct, SEEK_CUR) != 0) {
+                    break;
+                }
+            }
+            if (fgetc(f) == EOF) { /* LZW minimum code size */
+                break;
+            }
+            bool blocks_ok = true;
+            while (true) {
+                int n = fgetc(f);
+                if (n == 0) {
+                    break;
+                }
+                if (n < 0 || fseek(f, n, SEEK_CUR) != 0) {
+                    blocks_ok = false;
+                    break;
+                }
+            }
+            if (!blocks_ok) {
+                break;
+            }
+            image = true;
+        } else if (c == 0x21) { /* extension */
+            if (fgetc(f) == EOF) {
+                break;
+            }
+            bool blocks_ok = true;
+            while (true) {
+                int n = fgetc(f);
+                if (n == 0) {
+                    break;
+                }
+                if (n < 0 || fseek(f, n, SEEK_CUR) != 0) {
+                    blocks_ok = false;
+                    break;
+                }
+            }
+            if (!blocks_ok) {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+out:
+    fclose(f);
+    return ok;
+}
+
+static bool find_first_gif(const char *dir, char *out, size_t out_size)
+{
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return false;
+    }
+
+    bool found = false;
+    struct dirent *entry;
+    while ((entry = readdir(d)) != NULL) {
+        if (entry->d_name[0] == '.' || !has_gif_ext(entry->d_name)) {
+            continue;
+        }
+        char native[512];
+        snprintf(native, sizeof(native), "%s/%s", dir, entry->d_name);
+        struct stat st;
+        if (stat(native, &st) == 0 && S_ISREG(st.st_mode)) {
+            snprintf(out, out_size, "%s", native);
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 static void delete_gifs_in_dir(const char *dir)
 {
     DIR *d = opendir(dir);
@@ -418,11 +599,7 @@ static void delete_gifs_in_dir(const char *dir)
     }
     struct dirent *entry;
     while ((entry = readdir(d)) != NULL) {
-        if (entry->d_name[0] == '.') {
-            continue;
-        }
-        const char *dot = strrchr(entry->d_name, '.');
-        if (dot == NULL || strcasecmp(dot, ".gif") != 0) {
+        if (entry->d_name[0] == '.' || !has_gif_ext(entry->d_name)) {
             continue;
         }
         char path[512];
@@ -446,6 +623,11 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
         return upload_error(req, "400 Bad Request", "invalid slot");
     }
     if (!sdcard_mounted()) {
+        /* The card may have been inserted after boot. */
+        ESP_LOGW(TAG, "SD card not mounted, retrying before upload");
+        sdcard_remount();
+    }
+    if (!sdcard_mounted()) {
         return upload_error(req, "503 Service Unavailable", "SD card not mounted");
     }
     if (req->content_len <= 0 || req->content_len > GIF_UPLOAD_MAX_BYTES) {
@@ -455,12 +637,14 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     char dir[80];
     char tmp[96];
     char final[96];
+    char backup[96];
     snprintf(dir, sizeof(dir), SDCARD_MOUNT_POINT "/%s", slot);
     if (mkdir(dir, 0777) != 0 && errno != EEXIST) {
         return upload_error(req, "500 Internal Server Error", "cannot create folder");
     }
     snprintf(tmp, sizeof(tmp), "%s/upload.tmp", dir);
     snprintf(final, sizeof(final), "%s/animation.gif", dir);
+    snprintf(backup, sizeof(backup), "%s/.backup.gif", dir);
 
     /* Close the GIF files before replacing them on the card. */
     ui_gifs_suspend();
@@ -475,46 +659,66 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     static uint8_t buf[4096];
     size_t remaining = (size_t)req->content_len;
     esp_err_t err = ESP_OK;
+    unsigned timeouts = 0;
     while (remaining > 0) {
         size_t chunk = remaining > sizeof(buf) ? sizeof(buf) : remaining;
         int r = httpd_req_recv(req, (char *)buf, chunk);
         if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts >= 3) {
+                ESP_LOGW(TAG, "GIF receive timeout, aborting");
+                err = ESP_ERR_TIMEOUT;
+                break;
+            }
             continue;
         }
+        timeouts = 0;
         if (r <= 0 || fwrite(buf, 1, r, f) != (size_t)r) {
             err = ESP_FAIL;
             break;
         }
         remaining -= (size_t)r;
     }
-    fclose(f);
-    if (err != ESP_OK) {
+
+    bool flush_ok = (fflush(f) == 0);
+    if (flush_ok) {
+        (void)fsync(fileno(f)); /* make sure the card sees the whole file */
+    }
+    if (fclose(f) != 0) {
+        flush_ok = false;
+    }
+    if (err != ESP_OK || remaining != 0 || !flush_ok) {
         remove(tmp);
         ui_gifs_reload();
         return upload_error(req, "500 Internal Server Error", "receive failed");
     }
 
-    bool valid = false;
-    FILE *v = fopen(tmp, "rb");
-    if (v != NULL) {
-        char magic[6];
-        if (fread(magic, 1, sizeof(magic), v) == sizeof(magic)) {
-            valid = memcmp(magic, "GIF87a", 6) == 0 || memcmp(magic, "GIF89a", 6) == 0;
-        }
-        fclose(v);
-    }
-    if (!valid) {
+    if (!gif_file_valid(tmp, (size_t)req->content_len)) {
         remove(tmp);
         ui_gifs_reload();
-        return upload_error(req, "400 Bad Request", "not a GIF file");
+        return upload_error(req, "400 Bad Request", "not a valid GIF file");
     }
 
+    /* Replace the slot atomically: keep the old file as a hidden backup until
+     * the new file has been renamed into place. A failure restores it. */
+    char existing[512] = {0};
+    bool have_existing = find_first_gif(dir, existing, sizeof(existing));
+    remove(backup);
+    if (have_existing && rename(existing, backup) != 0) {
+        remove(tmp);
+        ui_gifs_reload();
+        return upload_error(req, "500 Internal Server Error", "cannot replace old GIF");
+    }
     delete_gifs_in_dir(dir);
-    remove(final);
     if (rename(tmp, final) != 0) {
+        if (have_existing && rename(backup, existing) != 0) {
+            ESP_LOGE(TAG, "cannot restore %s from %s", existing, backup);
+        }
         remove(tmp);
         ui_gifs_reload();
         return upload_error(req, "500 Internal Server Error", "save failed");
+    }
+    if (have_existing) {
+        remove(backup);
     }
 
     ESP_LOGI(TAG, "GIF uploaded: %s (%d bytes)", final, (int)req->content_len);
@@ -525,6 +729,118 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     snprintf(body, sizeof(body), "{\"result\":\"ok\",\"slot\":\"%s\"}", slot);
     return httpd_resp_sendstr(req, body);
+}
+
+/* --------------------------- firmware update --------------------------- */
+
+#define OTA_HTTP_MAX_BYTES (4 * 1024 * 1024)
+
+static esp_err_t ota_failed(httpd_req_t *req, esp_err_t err, const char *detail)
+{
+    ota_apply_abort();
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    ESP_LOGE(TAG, "firmware update failed: %s (%s)", detail, esp_err_to_name(err));
+    ui_ota_status("Update failed.\nRestarting...");
+    ota_schedule_failure_restart(4000);
+
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s (%s)", detail, esp_err_to_name(err));
+    return upload_error(req, "500 Internal Server Error", msg);
+}
+
+static esp_err_t ota_post_handler(httpd_req_t *req)
+{
+    if (ota_apply_in_progress()) {
+        return upload_error(req, "409 Conflict", "update already in progress");
+    }
+    if (req->content_len <= 0 || req->content_len > OTA_HTTP_MAX_BYTES) {
+        return upload_error(req, "400 Bad Request", "invalid firmware size");
+    }
+
+    ESP_LOGW(TAG, "firmware upload started: %d bytes", (int)req->content_len);
+    ui_show_ota();
+    ui_ota_status("Preparing update...");
+
+    /* Power save adds up to a DTIM interval of latency per burst; disable it
+     * while streaming the image, and restore it if the update fails. */
+    esp_err_t ps_err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (ps_err != ESP_OK) {
+        ESP_LOGW(TAG, "cannot disable Wi-Fi power save: %s", esp_err_to_name(ps_err));
+    }
+
+    esp_err_t err = ota_apply_begin((size_t)req->content_len);
+    if (err != ESP_OK) {
+        return ota_failed(req, err, "cannot start firmware update");
+    }
+
+    static uint8_t buf[16384];
+    size_t total = (size_t)req->content_len;
+    size_t remaining = total;
+    bool first_chunk = true;
+    unsigned last_pct = 0;
+    unsigned timeouts = 0;
+
+    ESP_LOGI(TAG, "OTA receiving %u bytes", (unsigned)total);
+    while (remaining > 0) {
+        size_t chunk = remaining > sizeof(buf) ? sizeof(buf) : remaining;
+        int r = httpd_req_recv(req, (char *)buf, chunk);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts >= 3) {
+                ESP_LOGW(TAG, "OTA receive timeout after %u/%u bytes",
+                         (unsigned)(total - remaining), (unsigned)total);
+                err = ESP_ERR_TIMEOUT;
+                break;
+            }
+            ESP_LOGW(TAG, "OTA receive timeout %u/3, still waiting", timeouts);
+            continue;
+        }
+        timeouts = 0;
+        if (r <= 0) {
+            ESP_LOGW(TAG, "OTA receive failed at %u/%u: %d",
+                     (unsigned)(total - remaining), (unsigned)total, r);
+            err = ESP_FAIL;
+            break;
+        }
+        /* ESP32 firmware images start with the 0xE9 magic byte. */
+        if (first_chunk) {
+            first_chunk = false;
+            if (buf[0] != 0xE9) {
+                ESP_LOGW(TAG, "OTA rejected: first byte 0x%02x", buf[0]);
+                err = ESP_ERR_INVALID_ARG;
+                break;
+            }
+        }
+        err = ota_apply_write(buf, (size_t)r);
+        if (err != ESP_OK) {
+            break;
+        }
+        remaining -= (size_t)r;
+
+        unsigned pct = (unsigned)(((total - remaining) * 100) / total);
+        if (pct >= last_pct + 5 || remaining == 0) {
+            last_pct = pct;
+            ESP_LOGI(TAG, "OTA progress: %u%% (%u/%u)", pct,
+                     (unsigned)(total - remaining), (unsigned)total);
+            ui_ota_status("Writing firmware...\n%u%%", pct);
+        }
+    }
+
+    if (err != ESP_OK || remaining != 0) {
+        return ota_failed(req, err != ESP_OK ? err : ESP_ERR_INVALID_SIZE, "firmware upload failed");
+    }
+
+    ui_ota_status("Verifying firmware...");
+    err = ota_apply_finish();
+    if (err != ESP_OK) {
+        return ota_failed(req, err, "firmware image rejected");
+    }
+
+    ui_ota_status("Update complete.\nRestarting...");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t sent = httpd_resp_sendstr(req, "{\"result\":\"ok\"}");
+    ota_schedule_restart(1500);
+    return sent;
 }
 
 /* Any unknown path (captive portal probes, favicon, ...) redirects to the
@@ -574,10 +890,17 @@ esp_err_t webserver_start(QueueHandle_t event_queue)
         .handler = upload_post_handler,
         .user_ctx = NULL,
     };
+    const httpd_uri_t uri_ota = {
+        .uri = "/ota",
+        .method = HTTP_POST,
+        .handler = ota_post_handler,
+        .user_ctx = NULL,
+    };
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_root));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_save));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_reset));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_upload));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_server, &uri_ota));
     ESP_ERROR_CHECK(httpd_register_err_handler(s_server, HTTPD_404_NOT_FOUND, captive_redirect_handler));
 
     ESP_LOGI(TAG, "web server started");

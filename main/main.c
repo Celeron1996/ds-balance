@@ -16,6 +16,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "ntp_time.h"
+#include "ota.h"
 #include "sdcard.h"
 #include "ui.h"
 #include "webserver.h"
@@ -27,6 +28,7 @@ static const char *TAG = "ds-balance";
 #define WIFI_CONNECT_TIMEOUT_MS     15000
 #define WIFI_RECONNECT_INTERVAL_MS  5000
 #define BALANCE_REFRESH_INTERVAL_MS 10000
+#define SD_REMOUNT_INTERVAL_MS      60000
 
 typedef enum {
     ST_SETUP,     /* screen 1: SoftAP + web provisioning */
@@ -47,6 +49,7 @@ static bool s_ap_running;
 static bool s_first_setup;
 static TaskHandle_t s_balance_task;
 static TickType_t s_last_reconnect;
+static TickType_t s_last_sd_retry;
 static volatile bool s_manual_refresh; /* set by the app task, consumed by balance_task */
 static volatile bool s_fetch_inflight; /* an HTTPS refresh/check is in progress */
 
@@ -124,6 +127,14 @@ static void balance_task(void *arg)
         bool manual = s_manual_refresh;
         s_manual_refresh = false;
 
+        /* Do not compete with a firmware update for flash/CPU/heap. */
+        if (ota_apply_in_progress()) {
+            if (manual) {
+                ui_balance_set_refreshing(false);
+            }
+            continue;
+        }
+
         /* Let a running full-screen/small GIF scene finish one full loop
          * instead of cancelling it with a routine refresh. */
         if (ui_balance_scene_active()) {
@@ -164,7 +175,7 @@ static void balance_task(void *arg)
 
         /* The HTTPS request may take several seconds; a GIF scene can start
          * while it is in flight. Do not let this stale result cancel it. */
-        if (ui_balance_scene_active()) {
+        if (ui_balance_scene_active() || ota_apply_in_progress()) {
             s_fetch_inflight = false;
             ui_balance_set_refreshing(false);
             continue;
@@ -462,6 +473,16 @@ static void app_task(void *arg)
             s_last_reconnect = xTaskGetTickCount();
             wifi_mgr_connect();
         }
+
+        /* A card inserted after boot becomes usable within a minute. */
+        if (!sdcard_mounted() &&
+            (xTaskGetTickCount() - s_last_sd_retry) > pdMS_TO_TICKS(SD_REMOUNT_INTERVAL_MS)) {
+            s_last_sd_retry = xTaskGetTickCount();
+            if (sdcard_remount() == ESP_OK) {
+                ESP_LOGI(TAG, "SD card available after remount");
+                ui_gifs_reload();
+            }
+        }
     }
 }
 
@@ -497,6 +518,11 @@ void app_main(void)
     ESP_ERROR_CHECK(wifi_mgr_init(s_q));
     ESP_ERROR_CHECK(webserver_start(s_q));
     ESP_ERROR_CHECK(button_init());
+
+    /* Cancel OTA rollback once all core subsystems came up. If a freshly
+     * updated image resets before this point, the bootloader restores the
+     * previous working slot. */
+    ota_mark_app_valid();
 
     xTaskCreate(button_task, "button", 3072, NULL, 5, NULL);
     xTaskCreate(app_task, "app", 6144, NULL, 6, NULL);

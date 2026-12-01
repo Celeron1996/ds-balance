@@ -21,6 +21,10 @@ void ui_show_setup(const char *ap_ssid, const char *url);
 void ui_show_connecting(void);
 void ui_connecting_status(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/* Full-screen progress screen used while a firmware update is running. */
+void ui_show_ota(void);
+void ui_ota_status(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
 /* Screen 3: DeepSeek balance. */
 typedef enum {
     UI_GIF_NORMAL = 0, /* idle animation */

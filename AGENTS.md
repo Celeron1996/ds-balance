@@ -111,32 +111,33 @@ idf.py -p COM5 monitor        # 退出：Ctrl + ]
 ```
 ds-balance/
 ├── CMakeLists.txt              project(ds-balance)
-├── partitions.csv              nvs/phy_init/factory(8MB)
-├── sdkconfig.defaults          S3 / 16MB flash / 8MB octal PSRAM / LVGL GIF+FS / FATFS LFN / TLS
-├── dependencies.lock           LVGL 9.6.0~1 + esp_lvgl_port 2.9.0
+├── partitions.csv              nvs / otadata / phy_init / ota_0(4MB) / ota_1(4MB)
+├── sdkconfig.defaults          S3 / 16MB flash / 8MB octal PSRAM / LVGL GIF+FS / FATFS LFN / TLS / OTA rollback
+├── dependencies.lock           LVGL 9.6.0~1 + esp_lvgl_port 2.9.2
 ├── managed_components/         LVGL / esp_lvgl_port（从参考工程缓存复制，勿提交 git）
 ├── resource/                   原始 500x500 GIF（32 帧，30ms/帧，透明底）
 │   └── optimized/              按显示尺寸优化的 GIF（132x132 / 360x360，白底，用于上传到 TF 卡）
 ├── patches/lvgl_gif_turbo/     LVGL 9.6 GIF Turbo 补丁的完整 lv_gif.c / gif.c
-├── tools/apply_gif_turbo_patch.py 重新下载 managed_components 后应用 Turbo 补丁
+├── tools/apply_gif_turbo_patch.py 应用/校验 Turbo 补丁（--check 校验，--warn 只告警）
 ├── tools/make_sd_gifs.py       生成 resource/optimized/*.gif
 ├── tools/make_currency_icons.py 生成人民币/美元符号图标（main/currency_*.bin）
 └── main/
     ├── CMakeLists.txt
     ├── idf_component.yml
     ├── app.h                   APP_EVT_* 事件定义
-    ├── main.c                  app_main + 三界面状态机 + 余额任务 + BOOT 键任务
+    ├── main.c                  app_main + 三界面状态机 + 余额任务 + BOOT 键任务 + SD 重挂载
     ├── board.c/.h              电源锁存/PWR 键、背光 PWM、电池 ADC、EXIO 复位辅助
     ├── i2c_exio.c/.h           I2C0 + TCA9554PWR（新 i2c_master 驱动）
-    ├── sdcard.c/.h             TF 卡挂载、五个 GIF 槽位扫描、目录管理
+    ├── sdcard.c/.h             TF 卡挂载（40MHz→20MHz 回退）、五槽位扫描、运行时重挂载
     ├── display.c/.h            QSPI ST77916 + LVGL port + 触摸 indev
     ├── lcd_panel_st77916.c/.h  ST77916 面板驱动（来自官方 demo，改名）
     ├── st77916_vendor_init.h   面板变体 2 的初始化序列（demo ST77916.c 提取）
     ├── cst816.c/.h             CST816S 触摸驱动 + touch_init()
     ├── esp_lcd_touch.c/.h      触摸抽象层（官方旧版，本地内置，避免组件依赖）
-    ├── ui.c/.h                 圆形 LVGL 界面 + 金额动画 + TF 卡 GIF 场景 + 触摸按钮
+    ├── ui.c/.h                 圆形 LVGL 界面 + 金额动画 + TF 卡 GIF 场景 + 触摸按钮 + OTA 进度页
     ├── wifi_mgr.c/.h           STA/APSTA、事件上报
-    ├── webserver.c/.h          配置网页、表单校验、Captive Portal DNS、/reset、/upload
+    ├── webserver.c/.h          配置网页、表单校验、Captive Portal DNS、/reset、/upload、/ota
+    ├── ota.c/.h                OTA 写入/校验/切换启动分区/回滚确认
     ├── config_store.c/.h       NVS 命名空间 "dsk"（ssid/pass/key）
     ├── balance.c/.h            DeepSeek HTTPS + cJSON + 网络诊断
     ├── ntp_time.c/.h           SNTP（东八区）
@@ -247,14 +248,41 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
   - 只改 API Key：保存后直接触发一次余额刷新，不重启 Wi-Fi；
   - 首次配网（NVS 无 Wi-Fi 或 API Key）仍然要求填写缺少的字段。
 - GIF 上传接口：`POST /upload?slot=<normal|decrease-big|decrease|increase-big|increase>`，
-  body 为原始 GIF（Content-Type 任意），上限 8 MB，校验文件头 `GIF87a`/`GIF89a`。
+  body 为原始 GIF（Content-Type 任意），上限 8 MB。服务端做结构校验：GIF87a/89a、
+  全局/局部色板、至少一个 image descriptor、完整 data sub-block、trailer，
+  不只是看文件头。
 - 页面上传 UI 使用 `XMLHttpRequest` 的 `upload.onprogress` 显示 **0~100% 进度条**；
   多文件按总体进度，按钮禁用并显示 “Uploading...”；上传到 100% 后服务端写入/校验期间
   显示 “Processing...”；完成后显示 “Upload complete: N file(s). ...”，失败时显示
   “Upload finished: x OK, y failed.” 并标红。C 的 `snprintf` 页面格式串里字面 `%` 要写成 `%%`。
-- 上传流程：写 `upload.tmp` → 校验 → 删除目录内旧 `*.gif` → 重命名为 `animation.gif`
-  → `ui_gifs_reload()`。写文件前调用 `ui_gifs_suspend()` 关闭正在播放的 GIF 文件句柄。
+- 上传流程（原子替换）：写 `upload.tmp` → flush/fsync → 结构校验 → 把目录里旧 GIF
+  改名为隐藏的 `.backup.gif` → 删除目录内其他 `*.gif` → 重命名 `upload.tmp` 为
+  `animation.gif` → 删除备份 → `ui_gifs_reload()`。任一步失败都会恢复旧文件，
+  不会出现“上传失败后槽位空白”。写文件前调用 `ui_gifs_suspend()` 关闭正在播放的句柄。
 - 建议尺寸：吉祥物 132x132，全屏 240~360 px；文件越小播放越流畅。
+
+### OTA 固件更新
+
+- 分区：`otadata` 0xf000/8KB；`ota_0` 0x20000/4MB；`ota_1` 0x420000/4MB。
+- 配置页底部 “Firmware Update” 上传 `build/ds-balance.bin`（≤4MB），`POST /ota`。
+  设备先校验首字节 `0xE9`，再流式写入非活动分区；`esp_ota_end()` 校验镜像，
+  并比较 app description 的 `project_name` 与运行固件一致，然后切换启动分区并重启。
+  镜像失败不会改变启动分区，4 秒后自动重启回原固件。
+- `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`：新镜像首次启动处于 PENDING_VERIFY，
+  `app_main` 在所有核心初始化完成后调用 `esp_ota_mark_app_valid_cancel_rollback()`；
+  若在此之前复位/崩溃，bootloader 回滚到上一个可用槽位。
+- 页面顶部显示固件版本/编译时间（`PROJECT_VER=1.1.0`），可用于确认 OTA 是否生效。
+- 实测（2.4GHz，RSSI 约 -66）：1.63MB 镜像，默认 5.7KB TCP 窗口约 118s；
+  `CONFIG_LWIP_TCP_WND_DEFAULT`/`SND_BUF_DEFAULT=32768` + OTA 接收块 16KB +
+  传输期间 `WIFI_PS_NONE` 后约 70s。链路抖动超过 15s 无数据会中止（3 次 5s 超时），
+  HTTP 返回 500，4 秒后重启回原分区。
+- 坏镜像/非 ESP 镜像：首字节不是 `0xE9` 或 `esp_ota_end()` 校验失败 → HTTP 500，
+  启动分区不变；实测上传文本文件返回 500，重启后仍运行原分区。
+- **首次从旧的 8MB factory 分区表升级必须用 USB 烧录一次**（`idf.py -p COM5 flash`），
+  会自动写入新 bootloader、partition table、`ota_data_initial.bin` 和 ota_0；
+  NVS 在 0x9000 不受影响，Wi-Fi/API Key 保留。之后才能用网页 OTA。
+- 更新过程会关闭当前 GIF/界面并显示 “Firmware Update” 全屏进度页；期间余额任务暂停。
+- 注意：`/ota` 与配置页一样没有认证，仅应在可信局域网使用。
 
 ### 网络 / 数据
 
@@ -341,25 +369,40 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
     - `gif.c`：在 `DecodeLZWTurbo()` 末尾增加 `GIF_DRAW_RAW` 的逐行回调（LVGL 需要）。
     `managed_components/` 不提交 Git；重新下载 LVGL 后必须运行
     `python tools/apply_gif_turbo_patch.py` 再编译，否则 Turbo 不生效（不会崩溃）。
+    `tools/apply_gif_turbo_patch.py --check` 校验哈希和 LVGL 版本（9.6.0~1）；
+    `main/CMakeLists.txt` 已把它挂到每次构建（`--warn` 模式，不阻断首次配置）。
     另外大图 GIF widget 使用 `LV_COLOR_FORMAT_RGB565`（省一半 draw buffer/写入），
     因此**全屏大图应是白底/不透明 GIF**；透明大图会显示黑底。
-21. **LVGL 刷新周期已改为 16ms，SD 卡提升到 40MHz。** `CONFIG_LV_DEF_REFR_PERIOD=16`
-    给 UI/时钟/加载动画 60Hz 上限（面板 60Hz）。SDMMC 1-bit 40MHz 在 32GB SDHC 卡上
-    实测可正常挂载；若换卡出现挂载/CRC 错误，先把 `sdcard.c` 的
-    `host.max_freq_khz` 调回 20000。
+21. **LVGL 刷新周期已改为 16ms，SD 卡 40MHz 优先、20MHz 回退。** `CONFIG_LV_DEF_REFR_PERIOD=16`
+    给 UI/时钟/加载动画 60Hz 上限（面板 60Hz）。`sdcard_init()` 先试 1-bit 40MHz，
+    失败后自动用 20MHz 重试；运行中卡未挂载时每 60s 重试，网页上传前也会重试一次。
+    若换卡后 20MHz 仍出现 CRC/挂载错误，再降低 `mount_card()` 的频率。
+22. **OTA 分区表切换后必须完整重烧一次。** 旧固件是 8MB factory @0x10000，新表把
+    `otadata` 放到 0xf000、`ota_0` 放到 0x20000。首次升级必须用 USB 执行
+    `idf.py -p COM5 flash`，它会写入新 bootloader、partition table、
+    `ota_data_initial.bin` 和 ota_0；NVS 在 0x9000 不受影响，Wi-Fi/API Key 保留。
+    不要只烧 app 而沿用旧分区表；网页 OTA 只在已经烧过新分区表的设备上可用。
+    若首次启动异常，可先 `idf.py -p COM5 erase-flash`（会清 NVS）再烧。
+23. **OTA 慢先看 TCP 窗口和 Wi-Fi，不要先怀疑 flash。** 默认 `LWIP_TCP_WND_DEFAULT=5760`
+    在 2.4GHz/RTT 下把 1.63MB 上传限制到约 15KB/s（实测 118s）；改成 32768 后约 70s。
+    OTA 接收块 16KB，传输期间 `esp_wifi_set_ps(WIFI_PS_NONE)`（失败恢复 MIN_MODEM）。
+    连续 3 次（约 15s）收不到数据会主动中止并重启，避免旧代码那样把 Web 服务永久卡死。
+    部分上传/校验失败不会改变启动分区；新镜像未在启动后确认会由 bootloader 回滚。
 
 ---
 
-## 7. 当前验证状态（2026-12-01）
+## 7. 当前验证状态（2026-12-02）
 
-- `idf.py build` 成功；app 大小 `0x192c60` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
-- 性能优化已落地：LVGL 刷新 16ms（UI 60Hz）、SD 40MHz、AnimatedGIF Turbo 补丁、
-  大图 widget RGB565。实测大图一轮约 **4.5s**（原 5.9s）、小图约 **1.1s**、normal 约 30fps；
-  大图剩余瓶颈仍是软件 GIF 解码/LVGL 图像绘制，Turbo 在该 GIF 上只有约 10~20% 增益。
+- `idf.py build` 成功；app 大小 `0x1975e0` ≈ 1.63 MB；4 MB OTA 槽剩余约 60%。
+- 性能优化已落地：LVGL 刷新 16ms（UI 60Hz）、SD 40MHz 优先（失败回退 20MHz）、
+  AnimatedGIF Turbo 补丁、大图 widget RGB565。实测大图一轮约 **4.5s**（原 5.9s）、
+  小图约 **1.1s**、normal 约 30fps；大图剩余瓶颈仍是软件 GIF 解码/LVGL 图像绘制，
+  Turbo 在该 GIF 上只有约 10~20% 增益。
 - 卡上的 normal 当前是自定义 307KB GIF（不是 `resource/optimized/normal.gif` 的 449KB 版本）；
   如果它循环异常，重新上传 `resource/optimized/normal.gif`。大图/小图特殊槽位为优化版
   `animation.gif`，每帧都有局部色板。
-- TF 卡：32GB SDHC，20 MHz 挂载；FATFS 长文件名 OK；5 个目录均找到 `animation.gif`。
+- TF 卡：32GB SDHC；历史日志曾在 20 MHz 挂载；当前代码优先 40 MHz、失败自动回退 20 MHz。
+  FATFS 长文件名 OK；5 个目录均找到 `animation.gif`。
 - 正常 GIF：`S:/normal/animation.gif` 加载成功并循环播放（用户确认 SD 卡动画正常）。
   修复“余额未变时每 10 秒重开 normal GIF”后，日志只在进入界面时出现一次 normal GIF，
   后续余额轮询不再重载/中断动画。
@@ -378,7 +421,8 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
   - 非 GIF 文件返回 400，旧文件不被删除；
   - 页面含 “Animated GIFs (optional)” 区域和 5 个文件选择框 + JS 上传；
   - 用户已用手机在同一 Wi-Fi 下打开设备网页并看到/上传 GIF；
-  - 页面上传已增加 XHR 进度条（0~100%）和完成/失败状态文字（页面 5619 字节）。
+  - 页面上传已增加 XHR 进度条（0~100%）和完成/失败状态文字；页面新增 OTA 区域，
+    `root_get_handler` 的静态页面缓冲区为 12 KB。
 - 配置页已支持“已有 NVS 配置时留空保持原值”（SSID/密码/API Key 均不再强制）：
   - 页面显示 “Saved configuration found...”，输入框无 `required`；
   - 全空提交 → 200 “Configuration unchanged”，设备不断网、不重启；
@@ -389,9 +433,36 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
   加载期间按钮禁用/半透明，用户确认连续点击只触发一次；请求结束后加载条自动消失。
 - 网页配置 / Wi-Fi 连接 / NTP / TLS / 余额刷新 / 触摸刷新按钮 均已验证。
 
+### 本次变更（2026-12-01，构建已验证，硬件待验证）
+
+- GIF 上传改为**原子替换**：新文件结构校验通过、旧文件备份后才切换；失败自动恢复。
+- OTA：`otadata` + `ota_0`/`ota_1` 各 4 MB；网页 `/ota` 流式上传、镜像校验、
+  `project_name` 校验、启动分区切换、rollback 确认；OTA 全屏进度页；固件版本 1.1.0。
+- SD：40 MHz 挂载失败自动回退 20 MHz；运行中未挂载每 60 s 重试；网页上传前重试。
+- 构建钩子：`tools/apply_gif_turbo_patch.py --check --warn` 每次构建检查哈希和 LVGL 版本。
+- 构建结果：bootloader `0x57a0`；app `0x1975e0`；镜像头 DIO、运行 QIO 不变。
+- **硬件已验证（2026-12-02）**：
+  - 新分区表 USB 烧录成功，bootloader 从 `ota_0` (0x20000) 启动；app version 1.1.0；
+    SD 卡实测以 **40 MHz** 挂载（未触发 20 MHz 回退）；TCA9554/屏幕/触摸/Wi-Fi/NTP/
+    余额刷新正常；日志出现 `running firmware marked valid`。
+  - 网页 OTA 成功：HTTP 200 → 写入 `ota_1` → 重启后 `running partition: ota_1` →
+    `marked valid`；1.63MB 约 **70s**（优化前 118s）。
+  - 非法固件：HTTP 500，启动分区不变，重启后仍运行原分区。
+  - 部分上传：30% 处链路中断，3 次接收超时后中止，启动分区不变，重启后仍在 `ota_1`。
+  - rollback：向 `ota_1` 写入“启动后、mark valid 前复位”的镜像并把 otadata 状态设为 NEW；
+    重启后 `ota_1` 变为 **ABORTED**，设备回到 `ota_0` 并标记 **VALID**。
+  - 非法 GIF 上传：HTTP 400，`normal` 目录原 71786 字节 GIF 保留，设备正常启动播放。
+- 本机页面预览：完整页面 8180 字节（`root_get_handler` 缓冲 12288），浏览器控制台无错误，
+  6 个文件输入（5 个 GIF + 1 个固件），两个 script 块均正常。
+- **尚未验证**：SD 40MHz 失败后的 20MHz 回退路径（当前卡 40MHz 正常）；OTA 全屏
+  “Firmware Update” 页面的视觉检查（日志确认已进入更新流程且无崩溃）。
+
 > 当前设备 NVS 中保存着测试用 Wi-Fi/API Key（未记录在本文件中）。
 > 清空方法：网页 Factory Reset、设置页 Reset 长按 3 秒、BOOT 长按 5 秒、
 > `erase_region 0x9000 0x6000` 或 `idf.py -p COM5 erase-flash`。
+>
+> 2026-12-02 rollback 实测后：设备运行 `ota_0`，`ota_1` 也已写入正常 1.1.0 镜像；
+> otadata 中 `ota_1` 状态仍为 ABORTED（测试遗留），不影响启动，下一次 OTA 会覆盖。
 
 **已知环境问题（非代码）：**
 
@@ -410,6 +481,8 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 3. `CONFIG_LV_GIF_CACHE_DECODE_DATA` 在 LVGL 9.6 源码中未实际使用，启用无意义。
 4. 可把上传时的 GIF 在 PC 端预处理（`tools/make_sd_gifs.py`）后再上传。
 5. 可读取 PCF85063A RTC 作为 NTP 前的时间源；QMI8658 手势/唤醒；低电量提示。
+6. 需要在硬件上验证：SD 40MHz 失败后的 20MHz 回退路径（当前卡 40MHz 正常，回退未触发）；
+   OTA 全屏 “Firmware Update” 页面的视觉检查（日志确认流程正常，未目视确认布局）。
 
 ---
 
@@ -443,4 +516,13 @@ python -m esptool --chip esp32s3 -p COM5 -b 460800 --before default_reset --afte
 
 # 上传 GIF（设备 AP 模式，PowerShell）
 Invoke-WebRequest -Uri "http://192.168.4.1/upload?slot=normal" -Method Post -InFile "resource\optimized\normal.gif" -ContentType "image/gif" -UseBasicParsing
+
+# 网页 OTA（设备 STA/AP 可达时；成功后约 1.5s 重启）
+Invoke-WebRequest -Uri "http://192.168.4.1/ota" -Method Post -InFile "build\ds-balance.bin" -ContentType "application/octet-stream" -TimeoutSec 180 -UseBasicParsing
+
+# 查看当前运行分区（启动日志）
+# 复位后串口应出现：ota: running partition: ota_0 / ota_1
+
+# 读取 otadata（seq/state/crc，state: 0=NEW 1=PENDING 2=VALID 3=INVALID 4=ABORTED）
+python -m esptool --chip esp32s3 -p COM5 -b 460800 --before default_reset --after no_reset read_flash 0xf000 0x2000 otadata.bin
 ```

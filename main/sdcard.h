@@ -18,6 +18,8 @@ extern "C" {
 extern const char *const sdcard_gif_slots[SDCARD_GIF_SLOT_COUNT];
 
 esp_err_t sdcard_init(void);
+/* Retry mounting a card that was absent at boot. No-op when already mounted. */
+esp_err_t sdcard_remount(void);
 bool sdcard_mounted(void);
 
 /* Find the first *.gif in /sdcard/<slot>/.

@@ -135,7 +135,7 @@ static void log_slot_files(void)
     }
 }
 
-esp_err_t sdcard_init(void)
+static esp_err_t mount_card(int freq_khz)
 {
     /* The microSD card's CD/DAT3 line is wired to the TCA9554PWR (EXIO3,
      * named SD_CS in the schematic, TF pin 2). Keep it high and give the
@@ -145,7 +145,6 @@ esp_err_t sdcard_init(void)
     vTaskDelay(pdMS_TO_TICKS(10));
     exio_set(3, true);
     vTaskDelay(pdMS_TO_TICKS(50));
-    ESP_LOGI(TAG, "TCA9554 output=0x%02x input=0x%02x", exio_read_reg(0x01), exio_read_reg(0x00));
 
     esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {
         .format_if_mount_failed = false, /* never format the user's card */
@@ -154,7 +153,7 @@ esp_err_t sdcard_init(void)
     };
 
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-    host.max_freq_khz = 40000; /* high-speed; 1-bit bus */
+    host.max_freq_khz = freq_khz;
     sdmmc_slot_config_t slot_cfg = SDMMC_SLOT_CONFIG_DEFAULT();
     slot_cfg.width = 1;
     slot_cfg.clk = SD_PIN_CLK;
@@ -165,15 +164,61 @@ esp_err_t sdcard_init(void)
     slot_cfg.d3 = -1;
     slot_cfg.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
 
+    s_mounted = false;
+    s_card = NULL;
     esp_err_t err = esp_vfs_fat_sdmmc_mount(SDCARD_MOUNT_POINT, &host, &slot_cfg, &mount_cfg, &s_card);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "SD mount failed: %s (animations run without files)", esp_err_to_name(err));
-        s_mounted = false;
+        s_card = NULL;
         return err;
     }
 
     s_mounted = true;
-    ESP_LOGI(TAG, "SD mounted at %s", SDCARD_MOUNT_POINT);
+    ESP_LOGI(TAG, "SD mounted at %s (%d kHz, 1-bit)", SDCARD_MOUNT_POINT, freq_khz);
+    return ESP_OK;
+}
+
+static esp_err_t mount_with_fallback(void)
+{
+    ESP_LOGI(TAG, "TCA9554 output=0x%02x input=0x%02x", exio_read_reg(0x01), exio_read_reg(0x00));
+
+    esp_err_t err = mount_card(40000);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SD mount at 40 MHz failed (%s), retrying at 20 MHz", esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(100));
+        err = mount_card(20000);
+    }
+    return err;
+}
+
+esp_err_t sdcard_init(void)
+{
+    esp_err_t err = mount_with_fallback();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SD mount failed: %s (animations run without files)", esp_err_to_name(err));
+        return err;
+    }
+
+    sdmmc_card_print_info(stdout, s_card);
+    log_slot_files();
+    return ESP_OK;
+}
+
+esp_err_t sdcard_remount(void)
+{
+    /* Only safe while no GIF file handles are open, i.e. when the card is
+     * currently unmounted. Callers that show animations must reload them
+     * after a successful remount. */
+    if (s_mounted) {
+        return ESP_OK;
+    }
+
+    ESP_LOGW(TAG, "retrying SD card mount");
+    esp_err_t err = mount_with_fallback();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "SD remount failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
     sdmmc_card_print_info(stdout, s_card);
     log_slot_files();
     return ESP_OK;

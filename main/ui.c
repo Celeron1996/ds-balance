@@ -555,12 +555,12 @@ void ui_show_setup(const char *ap_ssid, const char *url)
     lvgl_port_unlock();
 }
 
-void ui_show_connecting(void)
+static void show_busy_screen(const char *title, const char *message)
 {
     lvgl_port_lock(0);
 
     lv_obj_t *scr = screen_prepare();
-    make_title(scr, "Connecting Wi-Fi");
+    make_title(scr, title);
 
     lv_obj_t *spinner = lv_spinner_create(scr);
     lv_obj_set_size(spinner, 86, 86);
@@ -578,9 +578,34 @@ void ui_show_connecting(void)
     lv_obj_set_style_text_align(s_conn_status, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_set_style_text_font(s_conn_status, &lv_font_montserrat_16, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_conn_status, COL_TEXT, LV_PART_MAIN);
-    lv_label_set_text(s_conn_status, "Connecting...");
+    lv_label_set_text(s_conn_status, message);
     lv_obj_align(s_conn_status, LV_ALIGN_CENTER, 0, 74);
 
+    lvgl_port_unlock();
+}
+
+void ui_show_connecting(void)
+{
+    show_busy_screen("Connecting Wi-Fi", "Connecting...");
+}
+
+void ui_show_ota(void)
+{
+    show_busy_screen("Firmware Update", "Starting update...\nDo not power off");
+}
+
+void ui_ota_status(const char *fmt, ...)
+{
+    char buf[192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    lvgl_port_lock(0);
+    if (s_conn_status != NULL) {
+        lv_label_set_text(s_conn_status, buf);
+    }
     lvgl_port_unlock();
 }
 
