@@ -74,6 +74,7 @@ static lv_obj_t *s_battery;
 static lv_obj_t *s_gif_small;
 static lv_obj_t *s_gif_big;
 static lv_obj_t *s_gif_big_overlay;
+static bool s_small_normal; /* the small widget currently plays the normal GIF */
 
 static scene_t s_scene;
 static ui_gif_t s_scene_gif;
@@ -170,6 +171,7 @@ static lv_obj_t *screen_prepare(void)
     s_gif_small = NULL;
     s_gif_big = NULL;
     s_gif_big_overlay = NULL;
+    s_small_normal = false;
     s_reset_label = NULL;
     s_scene = SCENE_IDLE;
     s_on_balance = false;
@@ -406,7 +408,6 @@ static bool gif_load(lv_obj_t *gif, const char *path, uint16_t box, int32_t loop
     lv_obj_set_size(gif, box, box);
     lv_image_set_inner_align(gif, box == GIF_BIG_BOX ? LV_IMAGE_ALIGN_CONTAIN
                                                      : LV_IMAGE_ALIGN_CONTAIN_DOWNSCALE);
-    lv_gif_set_loop_count(gif, loops);
     lv_gif_set_src(gif, path);
     if (!lv_gif_is_loaded(gif)) {
         ESP_LOGW(TAG, "GIF load failed: %s", path);
@@ -414,6 +415,8 @@ static bool gif_load(lv_obj_t *gif, const char *path, uint16_t box, int32_t loop
         lv_gif_pause(gif);
         return false;
     }
+    /* Must be set after the source is open; setting it before is a no-op. */
+    lv_gif_set_loop_count(gif, loops);
     return true;
 }
 
@@ -426,7 +429,8 @@ static void start_normal(void)
         sdcard_find_gif("normal", s_path_normal, sizeof(s_path_normal), NULL, 0);
     }
     lv_obj_set_hidden(s_gif_small, false);
-    if (!gif_load(s_gif_small, s_path_normal, GIF_SMALL_BOX, 0)) {
+    s_small_normal = gif_load(s_gif_small, s_path_normal, GIF_SMALL_BOX, 0);
+    if (!s_small_normal) {
         ESP_LOGW(TAG, "normal GIF unavailable (normal folder)");
     } else {
         ESP_LOGI(TAG, "normal GIF: %s", s_path_normal);
@@ -488,6 +492,7 @@ static void start_small_scene(void)
 
     lv_obj_set_hidden(s_gif_small, false);
     if (gif_load(s_gif_small, s_path_small, GIF_SMALL_BOX, 1)) {
+        s_small_normal = false;
         s_scene = SCENE_SMALL;
         ESP_LOGI(TAG, "small GIF: %s", slot_for_gif(s_scene_gif, false));
         schedule_apply_locked(AMOUNT_DELAY_MS);
@@ -521,6 +526,11 @@ static void gif_ready_cb(lv_event_t *e)
         scene_schedule(big_done, 30);
     } else if (obj == s_gif_small && s_scene == SCENE_SMALL) {
         scene_schedule(small_done, 30);
+    } else if (obj == s_gif_small && s_scene == SCENE_IDLE) {
+        /* The GIF file's own repeat count can be "play once" even when it
+         * should loop. Set it back to infinite *before* the GIF timer checks
+         * the count after this event and pauses itself. */
+        lv_gif_set_loop_count(s_gif_small, 0);
     }
 }
 
@@ -820,7 +830,6 @@ void ui_balance_set_refreshing(bool refreshing)
         return;
     }
     s_refreshing = refreshing;
-    ESP_LOGI(TAG, "refreshing=%d", refreshing);
 
     if (s_refresh_btn != NULL) {
         lv_obj_set_clickable(s_refresh_btn, !refreshing);
@@ -865,6 +874,13 @@ void ui_balance_set_gif(ui_gif_t gif)
     }
     lvgl_port_lock(0);
     if (s_on_balance) {
+        /* The normal animation is already running: do not close/reopen the
+         * file on every unchanged balance poll (a failed reopen would leave
+         * the mascot area blank). */
+        if (s_scene == SCENE_IDLE && s_small_normal) {
+            lvgl_port_unlock();
+            return;
+        }
         stop_scene_locked();
         start_normal();
     }
@@ -953,6 +969,7 @@ void ui_gifs_suspend(void)
         lv_gif_set_src(s_gif_big, NULL);
         lv_gif_pause(s_gif_big);
     }
+    s_small_normal = false;
     s_path_normal[0] = '\0';
     lvgl_port_unlock();
 }

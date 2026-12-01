@@ -123,9 +123,6 @@ static void balance_task(void *arg)
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(BALANCE_REFRESH_INTERVAL_MS));
         bool manual = s_manual_refresh;
         s_manual_refresh = false;
-        if (manual) {
-            ESP_LOGI(TAG, "manual refresh begin");
-        }
 
         /* Let a running full-screen/small GIF scene finish one full loop
          * instead of cancelling it with a routine refresh. */

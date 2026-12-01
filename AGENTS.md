@@ -168,7 +168,8 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 
 - 原始 GIF：`resource/deepseek-normal.gif`、`deepseek-expend.gif`、`deepseek-charge.gif`
   （500x500，32 帧，30ms/帧，透明底）。
-- 优化版由脚本合成白底并缩放到显示尺寸：小图 132x132，大图 360x360。
+- 优化版由脚本合成白底并缩放到显示尺寸：小图 132x132，大图 360x360；
+  脚本还会给每帧补齐局部色板（AnimatedGIF 循环重启的要求）。
   **不要直接把 500x500 原图放到小图槽位**：S3 解码 500x500 很慢
   （实测大图一轮约 11 秒、小图一轮约 24 秒）；132/360 优化版在 `-O2` 下
   大图一轮约 5.9 秒、小图约 1.3 秒。
@@ -316,14 +317,30 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
     日志显示 `SPI Mode: QIO`，实际运行在 QIO。
 17. **不要把 500x500 原图直接放小图槽位**；LVGL GIF 解码是 CPU 密集型，尺寸越大越慢。
     网页已提示推荐尺寸。
+18. **余额未变化时不要重新加载 normal GIF。** 余额任务每 10 秒会在“余额未变”分支调用
+    `ui_balance_set_gif(UI_GIF_NORMAL)`；若每次都关闭并重开文件，偶发的文件打开/解码失败
+    会让吉祥物区域变空白。`ui.c` 现在用 `s_small_normal` 记录当前是否已在播放 normal，
+    `s_scene == SCENE_IDLE && s_small_normal` 时直接返回；只有场景结束或加载失败后才重试。
+19. **GIF 每帧都必须有局部色板（local color table）。** Pillow 生成的动画 GIF 往往第 0 帧
+    使用全局色板、后续帧使用局部色板；AnimatedGIF/LVGL 在循环重启时解析这种混合结构会
+    卡在第 0 帧并反复触发 `LV_EVENT_READY`（表现为吉祥物空白、`frame=0`）。
+    `tools/make_sd_gifs.py` 现在会调用 `ensure_local_palettes()` 给缺少局部色板的帧补一份
+    （复制全局色板），使每帧都有局部色板；`resource/optimized/*.gif` 已重新生成。
+    另外 `lv_gif_set_loop_count()` 必须在 `lv_gif_set_src()` **之后**调用才有效，
+    normal 的 `LV_EVENT_READY` 里也会再把循环次数设为 0。
 
 ---
 
 ## 7. 当前验证状态（2026-12-01）
 
-- `idf.py build` 成功；app 大小 `0x192390` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
+- `idf.py build` 成功；app 大小 `0x192330` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
 - TF 卡：32GB SDHC，20 MHz 挂载；FATFS 长文件名 OK；5 个目录均找到 `animation.gif`。
 - 正常 GIF：`S:/normal/animation.gif` 加载成功并循环播放（用户确认 SD 卡动画正常）。
+  修复“余额未变时每 10 秒重开 normal GIF”后，日志只在进入界面时出现一次 normal GIF，
+  后续余额轮询不再重载/中断动画。
+- 已修复“中间动画空白”：优化版 GIF 第 0 帧缺局部色板导致 AnimatedGIF 循环重启失败；
+  `tools/make_sd_gifs.py` 补齐后重新上传 normal/四张特殊 GIF。串口诊断确认 normal 的
+  `frame` 在 0~31 持续变化（不再卡在 0）。
 - 编译器 `CONFIG_COMPILER_OPTIMIZATION_PERF=y`（-O2）；GIF 解码比 -Og 快约 10~15%。
 - 真实余额变化场景已验证：`CNY 36.40 → 36.37` 时：
   - 日志 `full-screen GIF: decrease-big` → 5.9 s 后
