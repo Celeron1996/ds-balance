@@ -131,21 +131,42 @@ static esp_err_t root_get_handler(httpd_req_t *req)
     static char page[8192];
     char ssid[64] = {0};
     char ssid_html[128] = {0};
+    char saved_key[160] = {0};
+    bool has_wifi = config_store_has_wifi();
+    bool has_key = config_store_get_api_key(saved_key, sizeof(saved_key)) == ESP_OK && saved_key[0] != '\0';
 
-    config_store_get_wifi(ssid, sizeof(ssid), NULL, 0); /* ssid may not exist */
+    if (has_wifi) {
+        config_store_get_wifi(ssid, sizeof(ssid), NULL, 0);
+    }
     html_escape(ssid, ssid_html, sizeof(ssid_html));
+
+    const char *saved_hint = (has_wifi || has_key)
+        ? "<div class=\"sub\" style=\"color:#0F766E\">Saved configuration found. Leave the Wi-Fi name, password, or API key empty to keep the saved value.</div>"
+        : "";
+    const char *req_hint = "";
+    if (!has_wifi && !has_key) {
+        req_hint = "<div class=\"sub\" style=\"color:#DC2626\">Wi-Fi name and API key are required on first setup.</div>";
+    } else if (!has_wifi) {
+        req_hint = "<div class=\"sub\" style=\"color:#DC2626\">Wi-Fi name is required on first setup.</div>";
+    } else if (!has_key) {
+        req_hint = "<div class=\"sub\" style=\"color:#DC2626\">API key is required on first setup.</div>";
+    }
+    const char *pass_ph = has_wifi ? "leave empty to keep the saved password"
+                                   : "leave empty if open network";
+    const char *key_ph = has_key ? "leave empty to keep the saved key" : "sk-...";
 
     snprintf(page, sizeof(page),
              "%s<h2>DeepSeek Balance</h2>"
              "<div class=\"sub\">The device will connect to Wi-Fi and show your balance</div>"
+             "%s%s"
              "<form method=\"POST\" action=\"/save\">"
              "<label>Wi-Fi name (SSID)</label>"
-             "<input name=\"ssid\" maxlength=\"32\" required value=\"%s\">"
+             "<input name=\"ssid\" maxlength=\"32\" value=\"%s\" placeholder=\"leave empty to keep saved\">"
              "<label>Wi-Fi password</label>"
-             "<input name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"leave empty if open network\">"
+             "<input name=\"pass\" type=\"password\" maxlength=\"64\" placeholder=\"%s\">"
              "<label>DeepSeek API key</label>"
-             "<input name=\"key\" maxlength=\"128\" required placeholder=\"sk-...\">"
-             "<button type=\"submit\">Save and Connect</button></form>"
+             "<input name=\"key\" maxlength=\"128\" placeholder=\"%s\">"
+             "<button type=\"submit\">Save Configuration</button></form>"
              "<form method=\"POST\" action=\"/reset\">"
              "<button type=\"submit\" style=\"background:#DC2626;margin-top:10px\">Factory Reset</button></form>"
              "<div class=\"sub\" style=\"margin-top:16px\">The setup URL is shown at the bottom of the "
@@ -179,7 +200,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
              "}"
              "</script>"
              "</div></body></html>",
-             PAGE_HEAD, ssid_html);
+             PAGE_HEAD, saved_hint, req_hint, ssid_html, pass_ph, key_ph);
     return send_page(req, page);
 }
 
@@ -228,35 +249,106 @@ static esp_err_t save_post_handler(httpd_req_t *req)
     form_get_field(body, "pass", pass, sizeof(pass));
     form_get_field(body, "key", key, sizeof(key));
 
+    char saved_ssid[64] = {0};
+    char saved_pass[96] = {0};
+    char saved_key[160] = {0};
+    bool has_wifi = config_store_has_wifi();
+    bool has_key = config_store_get_api_key(saved_key, sizeof(saved_key)) == ESP_OK && saved_key[0] != '\0';
+    if (has_wifi) {
+        config_store_get_wifi(saved_ssid, sizeof(saved_ssid), saved_pass, sizeof(saved_pass));
+    }
+
     char err[128];
-    if (!config_validate_creds(ssid, pass, err, sizeof(err))) {
-        ESP_LOGW(TAG, "rejected credentials: %s", err);
-        post_event(APP_EVT_WIFI_CREDS_INVALID, err);
-        return send_result(req, "Configuration rejected", err);
+    char final_ssid[64] = {0};
+    char final_pass[96] = {0};
+    bool wifi_change = false;
+
+    /* Empty SSID: keep the saved Wi-Fi. An empty password with the same
+     * saved SSID also keeps the saved password instead of switching to an
+     * open network by accident. */
+    if (ssid[0] == '\0') {
+        if (!has_wifi) {
+            snprintf(err, sizeof(err), "Wi-Fi name required on first setup");
+            ESP_LOGW(TAG, "rejected: no saved Wi-Fi");
+            post_event(APP_EVT_WIFI_CREDS_INVALID, err);
+            return send_result(req, "Configuration rejected", err);
+        }
+        strlcpy(final_ssid, saved_ssid, sizeof(final_ssid));
+        if (pass[0] != '\0') {
+            if (!config_validate_creds(saved_ssid, pass, err, sizeof(err))) {
+                ESP_LOGW(TAG, "rejected credentials: %s", err);
+                post_event(APP_EVT_WIFI_CREDS_INVALID, err);
+                return send_result(req, "Configuration rejected", err);
+            }
+            strlcpy(final_pass, pass, sizeof(final_pass));
+            wifi_change = strcmp(final_pass, saved_pass) != 0;
+        } else {
+            strlcpy(final_pass, saved_pass, sizeof(final_pass));
+        }
+    } else {
+        if (!config_validate_creds(ssid, pass, err, sizeof(err))) {
+            ESP_LOGW(TAG, "rejected credentials: %s", err);
+            post_event(APP_EVT_WIFI_CREDS_INVALID, err);
+            return send_result(req, "Configuration rejected", err);
+        }
+        strlcpy(final_ssid, ssid, sizeof(final_ssid));
+        if (pass[0] == '\0' && has_wifi && strcmp(ssid, saved_ssid) == 0) {
+            strlcpy(final_pass, saved_pass, sizeof(final_pass));
+        } else {
+            strlcpy(final_pass, pass, sizeof(final_pass));
+        }
+        wifi_change = !has_wifi || strcmp(final_ssid, saved_ssid) != 0 ||
+                      strcmp(final_pass, saved_pass) != 0;
     }
 
     trim_inplace(key);
-    if (strlen(key) < 8) {
+    bool key_provided = key[0] != '\0';
+    if (!key_provided && !has_key) {
         snprintf(err, sizeof(err), "API key required (at least 8 characters)");
         ESP_LOGW(TAG, "rejected api key");
         post_event(APP_EVT_WIFI_CREDS_INVALID, err);
         return send_result(req, "Configuration rejected", err);
     }
-    if (strpbrk(key, " \t\r\n") != NULL) {
-        snprintf(err, sizeof(err), "API key must not contain spaces");
-        ESP_LOGW(TAG, "rejected api key (whitespace)");
-        post_event(APP_EVT_WIFI_CREDS_INVALID, err);
-        return send_result(req, "Configuration rejected", err);
+    if (key_provided) {
+        if (strlen(key) < 8) {
+            snprintf(err, sizeof(err), "API key required (at least 8 characters)");
+            ESP_LOGW(TAG, "rejected api key");
+            post_event(APP_EVT_WIFI_CREDS_INVALID, err);
+            return send_result(req, "Configuration rejected", err);
+        }
+        if (strpbrk(key, " \t\r\n") != NULL) {
+            snprintf(err, sizeof(err), "API key must not contain spaces");
+            ESP_LOGW(TAG, "rejected api key (whitespace)");
+            post_event(APP_EVT_WIFI_CREDS_INVALID, err);
+            return send_result(req, "Configuration rejected", err);
+        }
     }
 
-    config_store_set_wifi(ssid, pass);
-    config_store_set_api_key(key);
-    ESP_LOGI(TAG, "new configuration stored (ssid=%s)", ssid);
+    if (!wifi_change && !key_provided) {
+        ESP_LOGI(TAG, "configuration unchanged (empty fields, saved values kept)");
+        return send_result(req, "Configuration unchanged",
+                           "No new values were submitted; the saved Wi-Fi settings and API key were kept.");
+    }
 
-    post_event(APP_EVT_WIFI_CREDS_SAVED, NULL);
+    if (wifi_change) {
+        config_store_set_wifi(final_ssid, final_pass);
+        ESP_LOGI(TAG, "configuration stored (ssid=%s)", final_ssid);
+    }
+    if (key_provided) {
+        config_store_set_api_key(key);
+    }
+
+    if (wifi_change) {
+        post_event(APP_EVT_WIFI_CREDS_SAVED, NULL);
+        return send_result(req, "Configuration saved",
+                           "The device is connecting to Wi-Fi, watch the progress on its screen. "
+                           "The balance refreshes automatically once connected.");
+    }
+
+    post_event(APP_EVT_BUTTON, NULL);
     return send_result(req, "Configuration saved",
-                       "The device is connecting to Wi-Fi, watch the progress on its screen. "
-                       "The balance refreshes automatically once connected.");
+                       "The API key was updated. The saved Wi-Fi settings were kept and the "
+                       "balance refreshes automatically.");
 }
 
 static esp_err_t reset_post_handler(httpd_req_t *req)

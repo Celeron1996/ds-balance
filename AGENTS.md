@@ -228,6 +228,14 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 
 - 页面：`http://192.168.4.1`（AP）或设备 STA IP。
 - 表单：SSID / 密码 / API Key + 5 个可选 GIF 文件输入。
+- NVS 中已有 Wi-Fi/API 配置时，SSID、密码、API Key 输入框都可以留空（页面不再有 `required`）：
+  - SSID 留空：沿用已保存的 SSID；密码留空则沿用已保存密码，填了则只更新密码；
+  - SSID 与已保存 SSID 相同且密码留空：沿用已保存密码（不会误改成开放网络）；
+  - 改成一个新 SSID 且密码留空：按开放网络保存；
+  - API Key 留空：沿用已保存 Key；填了就校验并更新；
+  - 全部留空：返回 “Configuration unchanged”，不重连、不改配置；
+  - 只改 API Key：保存后直接触发一次余额刷新，不重启 Wi-Fi；
+  - 首次配网（NVS 无 Wi-Fi 或 API Key）仍然要求填写缺少的字段。
 - GIF 上传接口：`POST /upload?slot=<normal|decrease-big|decrease|increase-big|increase>`，
   body 为原始 GIF（Content-Type 任意），上限 8 MB，校验文件头 `GIF87a`/`GIF89a`。
 - 上传流程：写 `upload.tmp` → 校验 → 删除目录内旧 `*.gif` → 重命名为 `animation.gif`
@@ -306,7 +314,7 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 
 ## 7. 当前验证状态（2026-12-01）
 
-- `idf.py build` 成功；app 大小 `0x191630` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
+- `idf.py build` 成功；app 大小 `0x191e70` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
 - TF 卡：32GB SDHC，20 MHz 挂载；FATFS 长文件名 OK；5 个目录均找到 `animation.gif`。
 - 正常 GIF：`S:/normal/animation.gif` 加载成功并循环播放（用户确认 SD 卡动画正常）。
 - 编译器 `CONFIG_COMPILER_OPTIMIZATION_PERF=y`（-O2）；GIF 解码比 -Og 快约 10~15%。
@@ -321,6 +329,12 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
   - 非 GIF 文件返回 400，旧文件不被删除；
   - 页面含 “Animated GIFs (optional)” 区域和 5 个文件选择框 + JS 上传；
   - 用户已用手机在同一 Wi-Fi 下打开设备网页并看到/上传 GIF。
+- 配置页已支持“已有 NVS 配置时留空保持原值”（SSID/密码/API Key 均不再强制）：
+  - 页面显示 “Saved configuration found...”，输入框无 `required`；
+  - 全空提交 → 200 “Configuration unchanged”，设备不断网、不重启；
+  - SSID 预填 + 空密码/空 Key → unchanged（保留已保存密码，不会误改成开放网络）；
+  - 只提交 API Key（SSID/密码留空）→ “Configuration saved”，保留 Wi-Fi，页面仍可达；
+  - 首次配网仍要求缺少的 Wi-Fi/API 字段。
 - 网页配置 / Wi-Fi 连接 / NTP / TLS / 余额刷新 / 触摸刷新按钮 均已验证。
 
 > 当前设备 NVS 中保存着测试用 Wi-Fi/API Key（未记录在本文件中）。
@@ -331,8 +345,9 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 
 - 2.4GHz Wi-Fi 偶发断连（reason 2/205/201），重连逻辑会自动恢复；
 - 偶尔 `ESP_ERR_HTTP_CONNECT`/`no response headers`，下一次刷新恢复；
-- 路由器开启了客户端隔离：PC 有线网段无法访问设备的 Wi-Fi IP，
-  测试网页请用手机连同一 Wi-Fi，或让设备进入 AP 模式后用 PC 连 `DeepSeek-D515`。
+- 路由器可能开启客户端隔离：若 PC 访问设备 STA IP 超时，请用手机连同一 Wi-Fi，
+  或让设备进入 AP 模式后用 PC 连 `DeepSeek-D515`。本机测试时 PC 可直接访问设备
+  STA IP（当前测试为 `192.168.1.9`，DHCP 地址可能变化，以屏幕底部为准）。
 
 **可选优化：**
 
