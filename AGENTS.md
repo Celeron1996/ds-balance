@@ -248,6 +248,10 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
   - 首次配网（NVS 无 Wi-Fi 或 API Key）仍然要求填写缺少的字段。
 - GIF 上传接口：`POST /upload?slot=<normal|decrease-big|decrease|increase-big|increase>`，
   body 为原始 GIF（Content-Type 任意），上限 8 MB，校验文件头 `GIF87a`/`GIF89a`。
+- 页面上传 UI 使用 `XMLHttpRequest` 的 `upload.onprogress` 显示 **0~100% 进度条**；
+  多文件按总体进度，按钮禁用并显示 “Uploading...”；上传到 100% 后服务端写入/校验期间
+  显示 “Processing...”；完成后显示 “Upload complete: N file(s). ...”，失败时显示
+  “Upload finished: x OK, y failed.” 并标红。C 的 `snprintf` 页面格式串里字面 `%` 要写成 `%%`。
 - 上传流程：写 `upload.tmp` → 校验 → 删除目录内旧 `*.gif` → 重命名为 `animation.gif`
   → `ui_gifs_reload()`。写文件前调用 `ui_gifs_suspend()` 关闭正在播放的 GIF 文件句柄。
 - 建议尺寸：吉祥物 132x132，全屏 240~360 px；文件越小播放越流畅。
@@ -348,7 +352,7 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 
 ## 7. 当前验证状态（2026-12-01）
 
-- `idf.py build` 成功；app 大小 `0x1924b0` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
+- `idf.py build` 成功；app 大小 `0x192c60` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
 - 性能优化已落地：LVGL 刷新 16ms（UI 60Hz）、SD 40MHz、AnimatedGIF Turbo 补丁、
   大图 widget RGB565。实测大图一轮约 **4.5s**（原 5.9s）、小图约 **1.1s**、normal 约 30fps；
   大图剩余瓶颈仍是软件 GIF 解码/LVGL 图像绘制，Turbo 在该 GIF 上只有约 10~20% 增益。
@@ -373,7 +377,8 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
   - 上传后目录中只剩 `animation.gif`；
   - 非 GIF 文件返回 400，旧文件不被删除；
   - 页面含 “Animated GIFs (optional)” 区域和 5 个文件选择框 + JS 上传；
-  - 用户已用手机在同一 Wi-Fi 下打开设备网页并看到/上传 GIF。
+  - 用户已用手机在同一 Wi-Fi 下打开设备网页并看到/上传 GIF；
+  - 页面上传已增加 XHR 进度条（0~100%）和完成/失败状态文字（页面 5619 字节）。
 - 配置页已支持“已有 NVS 配置时留空保持原值”（SSID/密码/API Key 均不再强制）：
   - 页面显示 “Saved configuration found...”，输入框无 `required`；
   - 全空提交 → 200 “Configuration unchanged”，设备不断网、不重启；
