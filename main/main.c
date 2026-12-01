@@ -47,6 +47,8 @@ static bool s_ap_running;
 static bool s_first_setup;
 static TaskHandle_t s_balance_task;
 static TickType_t s_last_reconnect;
+static volatile bool s_manual_refresh; /* set by the app task, consumed by balance_task */
+static volatile bool s_fetch_inflight; /* an HTTPS refresh/check is in progress */
 
 /* ----------------------------- helpers ----------------------------- */
 
@@ -119,38 +121,55 @@ static void balance_task(void *arg)
 
     while (true) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(BALANCE_REFRESH_INTERVAL_MS));
+        bool manual = s_manual_refresh;
+        s_manual_refresh = false;
+        if (manual) {
+            ESP_LOGI(TAG, "manual refresh begin");
+        }
 
         /* Let a running full-screen/small GIF scene finish one full loop
          * instead of cancelling it with a routine refresh. */
         if (ui_balance_scene_active()) {
+            if (manual) {
+                ui_balance_set_refreshing(false);
+            }
             continue;
         }
 
         if (!wifi_mgr_is_connected()) {
             ui_balance_set_api("Waiting for network...");
+            if (manual) {
+                ui_balance_set_refreshing(false);
+            }
             continue;
         }
+
+        s_fetch_inflight = true;
 
         /* TLS verifies certificate dates, wait for a sane clock first */
         if (!ntp_time_synced()) {
             ui_balance_set_api("Syncing time...");
-            for (int i = 0; i < 15 && !ntp_time_synced() && wifi_mgr_is_connected(); i++) {
-                vTaskDelay(pdMS_TO_TICKS(2000));
+            for (int i = 0; i < 5 && !ntp_time_synced() && wifi_mgr_is_connected(); i++) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
             }
         }
 
         if (config_store_get_api_key(key, sizeof(key)) != ESP_OK || key[0] == '\0') {
             ui_balance_set_amount("--");
             ui_balance_set_api("No API key set");
+            s_fetch_inflight = false;
+            ui_balance_set_refreshing(false);
             continue;
         }
 
         balance_info_t info;
-        balance_result_t r = balance_fetch(key, &info);
+        balance_result_t r = balance_fetch_timeout(key, &info, manual ? 5000 : 8000);
 
         /* The HTTPS request may take several seconds; a GIF scene can start
          * while it is in flight. Do not let this stale result cancel it. */
         if (ui_balance_scene_active()) {
+            s_fetch_inflight = false;
+            ui_balance_set_refreshing(false);
             continue;
         }
 
@@ -205,6 +224,9 @@ static void balance_task(void *arg)
             /* a special scene must not stay frozen on errors */
             ui_balance_set_gif(UI_GIF_NORMAL);
         }
+
+        s_fetch_inflight = false;
+        ui_balance_set_refreshing(false);
     }
 }
 
@@ -407,7 +429,15 @@ static void app_task(void *arg)
                 s_last_reconnect = xTaskGetTickCount();
                 break;
             case APP_EVT_BUTTON:
-                xTaskNotifyGive(s_balance_task);
+                ui_balance_set_refreshing(true);
+                if (s_fetch_inflight) {
+                    /* A request is already in flight; it will finish and hide
+                     * the indicator. Do not queue a second request. */
+                    s_manual_refresh = false;
+                } else {
+                    s_manual_refresh = true;
+                    xTaskNotifyGive(s_balance_task);
+                }
                 break;
             case APP_EVT_FACTORY_RESET:
                 factory_reset_now();

@@ -98,9 +98,12 @@ static balance_result_t parse_balance(const char *body, balance_info_t *info)
     return result;
 }
 
-balance_result_t balance_fetch(const char *api_key, balance_info_t *info)
+balance_result_t balance_fetch_timeout(const char *api_key, balance_info_t *info, int timeout_ms)
 {
     memset(info, 0, sizeof(*info));
+    if (timeout_ms <= 0) {
+        timeout_ms = 10000;
+    }
 
     char auth[192];
     snprintf(auth, sizeof(auth), "Bearer %s", api_key);
@@ -108,7 +111,7 @@ balance_result_t balance_fetch(const char *api_key, balance_info_t *info)
     const esp_http_client_config_t cfg = {
         .url = DEEPSEEK_BALANCE_URL,
         .method = HTTP_METHOD_GET,
-        .timeout_ms = 15000,
+        .timeout_ms = timeout_ms,
         .crt_bundle_attach = deepseek_ca_attach,
         .buffer_size = 1024,
         .buffer_size_tx = 512,
@@ -170,4 +173,9 @@ balance_result_t balance_fetch(const char *api_key, balance_info_t *info)
 
     info->result = result;
     return result;
+}
+
+balance_result_t balance_fetch(const char *api_key, balance_info_t *info)
+{
+    return balance_fetch_timeout(api_key, info, 10000);
 }

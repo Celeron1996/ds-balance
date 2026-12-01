@@ -61,6 +61,10 @@ static lv_obj_t *s_amount_icon;
 static lv_obj_t *s_amount_text;
 static lv_obj_t *s_wifi_icon;
 static lv_obj_t *s_wifi_slash;
+static lv_obj_t *s_refresh_btn;
+static lv_obj_t *s_refresh_icon;
+static lv_obj_t *s_refresh_overlay;
+static bool s_refreshing;
 static lv_obj_t *s_api;
 static lv_obj_t *s_url;
 static lv_obj_t *s_clock;
@@ -155,6 +159,10 @@ static lv_obj_t *screen_prepare(void)
     s_amount_text = NULL;
     s_wifi_icon = NULL;
     s_wifi_slash = NULL;
+    s_refresh_btn = NULL;
+    s_refresh_icon = NULL;
+    s_refresh_overlay = NULL;
+    s_refreshing = false;
     s_api = NULL;
     s_url = NULL;
     s_clock = NULL;
@@ -201,11 +209,62 @@ static void make_center_line(lv_obj_t *scr, const char *text, int y,
 
 /* ------------------------- touch action helpers ------------------------- */
 
-static void refresh_clicked_cb(lv_event_t *e)
+static void refresh_scale_anim_cb(void *var, int32_t value)
 {
-    (void)e;
-    if (s_refresh_cb != NULL) {
-        s_refresh_cb();
+    lv_obj_t *obj = (lv_obj_t *)var;
+    lv_obj_set_style_transform_scale_x(obj, value, LV_PART_MAIN);
+    lv_obj_set_style_transform_scale_y(obj, value, LV_PART_MAIN);
+}
+
+static void refresh_scale_to(lv_obj_t *btn, int32_t to, uint32_t ms)
+{
+    lv_anim_delete(btn, refresh_scale_anim_cb);
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, btn);
+    lv_anim_set_exec_cb(&anim, refresh_scale_anim_cb);
+    lv_anim_set_values(&anim, lv_obj_get_style_transform_scale_x(btn, LV_PART_MAIN), to);
+    lv_anim_set_duration(&anim, ms);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_start(&anim);
+}
+
+static void refresh_rotation_anim_cb(void *var, int32_t value)
+{
+    lv_obj_set_style_transform_rotation((lv_obj_t *)var, value, LV_PART_MAIN);
+}
+
+static void refresh_spin_icon(void)
+{
+    if (s_refresh_icon == NULL) {
+        return;
+    }
+    lv_anim_delete(s_refresh_icon, refresh_rotation_anim_cb);
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, s_refresh_icon);
+    lv_anim_set_exec_cb(&anim, refresh_rotation_anim_cb);
+    lv_anim_set_values(&anim, 0, 3600); /* 0.1 degree units: one full turn */
+    lv_anim_set_duration(&anim, 450);
+    lv_anim_set_path_cb(&anim, lv_anim_path_linear);
+    lv_anim_start(&anim);
+}
+
+static void refresh_button_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_obj_t *btn = lv_event_get_target(e);
+
+    if (code == LV_EVENT_PRESSED) {
+        refresh_scale_to(btn, 220, 70);
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        refresh_scale_to(btn, 256, 120);
+    } else if (code == LV_EVENT_CLICKED) {
+        refresh_spin_icon();
+        ui_balance_set_refreshing(true);
+        if (s_refresh_cb != NULL) {
+            s_refresh_cb();
+        }
     }
 }
 
@@ -256,13 +315,20 @@ static lv_obj_t *make_refresh_button(lv_obj_t *scr)
     lv_obj_set_style_bg_opa(btn, LV_OPA_20, LV_STATE_PRESSED);
     lv_obj_set_ext_click_area(btn, 8);
 
+    lv_obj_set_style_transform_pivot_x(btn, lv_pct(50), LV_PART_MAIN);
+    lv_obj_set_style_transform_pivot_y(btn, lv_pct(50), LV_PART_MAIN);
+
     lv_obj_t *icon = lv_label_create(btn);
     lv_label_set_text(icon, LV_SYMBOL_REFRESH);
     lv_obj_set_style_text_font(icon, &lv_font_montserrat_28, LV_PART_MAIN);
     lv_obj_set_style_text_color(icon, COL_ACCENT, LV_PART_MAIN);
+    lv_obj_set_style_transform_pivot_x(icon, lv_pct(50), LV_PART_MAIN);
+    lv_obj_set_style_transform_pivot_y(icon, lv_pct(50), LV_PART_MAIN);
     lv_obj_center(icon);
 
-    lv_obj_add_event_cb(btn, refresh_clicked_cb, LV_EVENT_CLICKED, NULL);
+    s_refresh_btn = btn;
+    s_refresh_icon = icon;
+    lv_obj_add_event_cb(btn, refresh_button_event_cb, LV_EVENT_ALL, NULL);
     return btn;
 }
 
@@ -611,6 +677,30 @@ void ui_show_balance(void)
 
     make_refresh_button(scr);
 
+    /* circular loading indicator shown while a manual refresh is running */
+    s_refresh_overlay = lv_obj_create(scr);
+    lv_obj_remove_style_all(s_refresh_overlay);
+    lv_obj_set_size(s_refresh_overlay, 108, 108);
+    lv_obj_align(s_refresh_overlay, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(s_refresh_overlay, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_refresh_overlay, lv_color_white(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_refresh_overlay, LV_OPA_90, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_refresh_overlay, 3, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_refresh_overlay, COL_SPINNER_BG, LV_PART_MAIN);
+    lv_obj_set_scrollable(s_refresh_overlay, false);
+    lv_obj_set_clickable(s_refresh_overlay, false);
+    lv_obj_set_hidden(s_refresh_overlay, true);
+
+    lv_obj_t *refresh_spinner = lv_spinner_create(s_refresh_overlay);
+    lv_obj_set_size(refresh_spinner, 64, 64);
+    lv_obj_set_style_arc_color(refresh_spinner, COL_SPINNER_BG, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(refresh_spinner, COL_ACCENT, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(refresh_spinner, 8, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(refresh_spinner, 8, LV_PART_MAIN);
+    lv_obj_center(refresh_spinner);
+    lv_obj_set_clickable(refresh_spinner, false);
+    lv_spinner_set_anim_params(refresh_spinner, 900, 60);
+
     /* full-screen GIF overlay (hidden until the balance changes) */
     s_gif_big_overlay = lv_obj_create(scr);
     lv_obj_remove_style_all(s_gif_big_overlay);
@@ -718,6 +808,29 @@ void ui_balance_set_wifi(bool connected)
     }
     if (s_wifi_slash != NULL) {
         lv_obj_set_hidden(s_wifi_slash, connected);
+    }
+    lvgl_port_unlock();
+}
+
+void ui_balance_set_refreshing(bool refreshing)
+{
+    lvgl_port_lock(0);
+    if (s_refreshing == refreshing) {
+        lvgl_port_unlock();
+        return;
+    }
+    s_refreshing = refreshing;
+    ESP_LOGI(TAG, "refreshing=%d", refreshing);
+
+    if (s_refresh_btn != NULL) {
+        lv_obj_set_clickable(s_refresh_btn, !refreshing);
+        lv_obj_set_style_opa(s_refresh_btn, refreshing ? LV_OPA_40 : LV_OPA_COVER, LV_PART_MAIN);
+    }
+    if (s_refresh_overlay != NULL) {
+        lv_obj_set_hidden(s_refresh_overlay, !refreshing);
+        if (refreshing) {
+            lv_obj_move_foreground(s_refresh_overlay);
+        }
     }
     lvgl_port_unlock();
 }

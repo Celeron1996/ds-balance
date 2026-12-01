@@ -219,6 +219,13 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 ### 触摸交互
 
 - 界面 3 右侧圆形 ⟳ 按钮：点击 → `APP_EVT_BUTTON` → 立即刷新余额。
+  - 按下时按钮缩放，点击时刷新图标旋转 360°；
+  - 同时屏幕中心弹出 108px 圆形加载卡片（64px spinner），按钮半透明并禁用点击；
+  - 手动刷新结束（成功/失败/无网络/场景占用跳过）后自动隐藏加载条并恢复按钮；
+  - `s_manual_refresh` 由 app 任务置位、`balance_task` 消费，避免重复触发；
+  - `s_fetch_inflight` 表示已有 HTTPS 请求在途：此时点击只显示加载条/禁用按钮，
+    不再排队第二个请求，当前请求结束后统一隐藏；
+  - 手动请求 HTTP 超时 5 s、自动刷新 8 s、NTP 等待上限 5 s，避免加载条长时间停留。
 - 设置页底部 “Hold 3s: Reset”：按住 3 秒 → `APP_EVT_FACTORY_RESET`。
 - BOOT 键（GPIO0，若板上存在）：短按刷新；长按 5 秒恢复出厂。
 - 触摸 LVGL 轮询（30 ms），未使用 CST816 中断。按下/松开时串口打印
@@ -314,7 +321,7 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 
 ## 7. 当前验证状态（2026-12-01）
 
-- `idf.py build` 成功；app 大小 `0x191e70` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
+- `idf.py build` 成功；app 大小 `0x192390` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
 - TF 卡：32GB SDHC，20 MHz 挂载；FATFS 长文件名 OK；5 个目录均找到 `animation.gif`。
 - 正常 GIF：`S:/normal/animation.gif` 加载成功并循环播放（用户确认 SD 卡动画正常）。
 - 编译器 `CONFIG_COMPILER_OPTIMIZATION_PERF=y`（-O2）；GIF 解码比 -Og 快约 10~15%。
@@ -335,6 +342,8 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
   - SSID 预填 + 空密码/空 Key → unchanged（保留已保存密码，不会误改成开放网络）；
   - 只提交 API Key（SSID/密码留空）→ “Configuration saved”，保留 Wi-Fi，页面仍可达；
   - 首次配网仍要求缺少的 Wi-Fi/API 字段。
+- 刷新按钮：按下缩放、点击图标旋转、屏幕中心 108px 圆形加载卡片；
+  加载期间按钮禁用/半透明，用户确认连续点击只触发一次；请求结束后加载条自动消失。
 - 网页配置 / Wi-Fi 连接 / NTP / TLS / 余额刷新 / 触摸刷新按钮 均已验证。
 
 > 当前设备 NVS 中保存着测试用 Wi-Fi/API Key（未记录在本文件中）。

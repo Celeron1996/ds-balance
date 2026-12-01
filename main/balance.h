@@ -21,6 +21,8 @@ typedef struct {
 
 /* Query https://api.deepseek.com/user/balance */
 balance_result_t balance_fetch(const char *api_key, balance_info_t *info);
+/* Same, with an explicit HTTP timeout (manual refreshes use a shorter one). */
+balance_result_t balance_fetch_timeout(const char *api_key, balance_info_t *info, int timeout_ms);
 
 #ifdef __cplusplus
 }

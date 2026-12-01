@@ -31,6 +31,8 @@ typedef enum {
 void ui_show_balance(void);
 void ui_balance_set_amount(const char *text);
 void ui_balance_set_wifi(bool connected); /* small icon: green wifi / gray wifi + red slash */
+/* Show/hide the circular "refreshing" indicator and block the refresh button. */
+void ui_balance_set_refreshing(bool refreshing);
 void ui_balance_set_gif(ui_gif_t gif);
 /* Play the full-screen charge/expend GIF once, then the matching small GIF
  * once. The amount field is updated while the small GIF plays, so the
