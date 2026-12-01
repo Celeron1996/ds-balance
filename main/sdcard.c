@@ -154,7 +154,7 @@ esp_err_t sdcard_init(void)
     };
 
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-    host.max_freq_khz = 20000;
+    host.max_freq_khz = 40000; /* high-speed; 1-bit bus */
     sdmmc_slot_config_t slot_cfg = SDMMC_SLOT_CONFIG_DEFAULT();
     slot_cfg.width = 1;
     slot_cfg.clk = SD_PIN_CLK;

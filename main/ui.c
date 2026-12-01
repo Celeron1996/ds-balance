@@ -723,6 +723,10 @@ void ui_show_balance(void)
     lv_obj_set_hidden(s_gif_big_overlay, true);
 
     s_gif_big = lv_gif_create(s_gif_big_overlay);
+    /* The full-screen GIFs are opaque/white; RGB565 halves the framebuffer
+     * and palette write cost. (Transparent custom full-screen GIFs would
+     * show black where transparent; the web page recommends opaque files.) */
+    lv_gif_set_color_format(s_gif_big, LV_COLOR_FORMAT_RGB565);
     lv_obj_set_size(s_gif_big, GIF_BIG_BOX, GIF_BIG_BOX);
     lv_image_set_inner_align(s_gif_big, LV_IMAGE_ALIGN_CONTAIN_DOWNSCALE);
     lv_obj_center(s_gif_big);

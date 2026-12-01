@@ -117,6 +117,8 @@ ds-balance/
 ├── managed_components/         LVGL / esp_lvgl_port（从参考工程缓存复制，勿提交 git）
 ├── resource/                   原始 500x500 GIF（32 帧，30ms/帧，透明底）
 │   └── optimized/              按显示尺寸优化的 GIF（132x132 / 360x360，白底，用于上传到 TF 卡）
+├── patches/lvgl_gif_turbo/     LVGL 9.6 GIF Turbo 补丁的完整 lv_gif.c / gif.c
+├── tools/apply_gif_turbo_patch.py 重新下载 managed_components 后应用 Turbo 补丁
 ├── tools/make_sd_gifs.py       生成 resource/optimized/*.gif
 ├── tools/make_currency_icons.py 生成人民币/美元符号图标（main/currency_*.bin）
 └── main/
@@ -328,12 +330,31 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
     （复制全局色板），使每帧都有局部色板；`resource/optimized/*.gif` 已重新生成。
     另外 `lv_gif_set_loop_count()` 必须在 `lv_gif_set_src()` **之后**调用才有效，
     normal 的 `LV_EVENT_READY` 里也会再把循环次数设为 0。
+20. **大图 GIF 已启用 AnimatedGIF Turbo + RGB565 优化，但需要维护组件补丁。**
+    LVGL 9.6 的 `lv_gif` 默认不启用 Turbo，且 Turbo 解码器原来只支持 cooked 输出；
+    本工程在 `managed_components` 里做了两处修改（`patches/lvgl_gif_turbo/`）：
+    - `lv_gif.c`：给 `GIFIMAGE.pTurboBuffer` 分配/释放（`width*height + 24KB`，PSRAM）；
+    - `gif.c`：在 `DecodeLZWTurbo()` 末尾增加 `GIF_DRAW_RAW` 的逐行回调（LVGL 需要）。
+    `managed_components/` 不提交 Git；重新下载 LVGL 后必须运行
+    `python tools/apply_gif_turbo_patch.py` 再编译，否则 Turbo 不生效（不会崩溃）。
+    另外大图 GIF widget 使用 `LV_COLOR_FORMAT_RGB565`（省一半 draw buffer/写入），
+    因此**全屏大图应是白底/不透明 GIF**；透明大图会显示黑底。
+21. **LVGL 刷新周期已改为 16ms，SD 卡提升到 40MHz。** `CONFIG_LV_DEF_REFR_PERIOD=16`
+    给 UI/时钟/加载动画 60Hz 上限（面板 60Hz）。SDMMC 1-bit 40MHz 在 32GB SDHC 卡上
+    实测可正常挂载；若换卡出现挂载/CRC 错误，先把 `sdcard.c` 的
+    `host.max_freq_khz` 调回 20000。
 
 ---
 
 ## 7. 当前验证状态（2026-12-01）
 
-- `idf.py build` 成功；app 大小 `0x192330` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
+- `idf.py build` 成功；app 大小 `0x1924b0` ≈ 1.64 MB，8 MB factory 分区剩余 80%（已移除内编动画）。
+- 性能优化已落地：LVGL 刷新 16ms（UI 60Hz）、SD 40MHz、AnimatedGIF Turbo 补丁、
+  大图 widget RGB565。实测大图一轮约 **4.5s**（原 5.9s）、小图约 **1.1s**、normal 约 30fps；
+  大图剩余瓶颈仍是软件 GIF 解码/LVGL 图像绘制，Turbo 在该 GIF 上只有约 10~20% 增益。
+- 卡上的 normal 当前是自定义 307KB GIF（不是 `resource/optimized/normal.gif` 的 449KB 版本）；
+  如果它循环异常，重新上传 `resource/optimized/normal.gif`。大图/小图特殊槽位为优化版
+  `animation.gif`，每帧都有局部色板。
 - TF 卡：32GB SDHC，20 MHz 挂载；FATFS 长文件名 OK；5 个目录均找到 `animation.gif`。
 - 正常 GIF：`S:/normal/animation.gif` 加载成功并循环播放（用户确认 SD 卡动画正常）。
   修复“余额未变时每 10 秒重开 normal GIF”后，日志只在进入界面时出现一次 normal GIF，
@@ -377,12 +398,11 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
 
 **可选优化：**
 
-1. 大图 GIF 一轮 5.9 秒仍偏慢；用户当前选择优先保持 360x360 清晰度。
-   可把 `resource/optimized/*-big.gif` 改成 240x240（约 3 秒）再上传；或使用更少帧的自定义 GIF。
-2. AnimatedGIF 自带 Turbo 模式（宣称最多 30x），但 LVGL 9.6 的 `lv_gif` 没有启用；
-   如果后续愿意维护对 `managed_components/lvgl__lvgl/src/widgets/gif/lv_gif.c` 的补丁，
-   可在 `gif_initialize()` 里分配 `pTurboBuffer` 并实现对应释放，能显著提升大图速度。
-3. 可启用 `CONFIG_LV_GIF_CACHE_DECODE_DATA` 观察是否改善（当前未启用）。
+1. 大图 GIF 一轮 4.5 秒仍偏慢；用户当前选择优先保持 360x360 清晰度。
+   可把 `resource/optimized/*-big.gif` 改成 240x240 或减少帧数再上传（画质/流畅度取舍）。
+2. AnimatedGIF Turbo 已启用但对该 360x360/32 帧素材只有约 10~20% 增益；剩余瓶颈是
+   软件 GIF 解码与 LVGL 图像绘制。进一步优化需要自定义帧缓存播放器/预解码或更低分辨率。
+3. `CONFIG_LV_GIF_CACHE_DECODE_DATA` 在 LVGL 9.6 源码中未实际使用，启用无意义。
 4. 可把上传时的 GIF 在 PC 端预处理（`tools/make_sd_gifs.py`）后再上传。
 5. 可读取 PCF85063A RTC 作为 NTP 前的时间源；QMI8658 手势/唤醒；低电量提示。
 

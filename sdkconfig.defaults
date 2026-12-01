@@ -45,6 +45,8 @@ CONFIG_LV_FONT_MONTSERRAT_48=y
 CONFIG_LV_USE_CLIB_MALLOC=y
 CONFIG_LV_USE_CLIB_STRING=y
 CONFIG_LV_USE_CLIB_SPRINTF=y
+# Allow 60 Hz UI updates (panel refresh is ~60 Hz)
+CONFIG_LV_DEF_REFR_PERIOD=16
 
 # GIF animations are read from the TF card through the stdio FS ("S:/...")
 CONFIG_LV_USE_GIF=y
