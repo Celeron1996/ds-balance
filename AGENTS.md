@@ -503,6 +503,10 @@ python tools\make_currency_icons.py # 生成 main/currency_*.bin（¥ / $）
   - `硬件资料\ESP32-S3-Touch-LCD-1.85_V2.1.pdf`：原理图（TF 卡/EXIO3 关键）。
   - `示例程序\ESP32-S3-Touch-LCD-1.85-Demo\ESP-IDF\ESP32-S3-Touch-LCD-1.85-Test\`：
     官方驱动来源（LVGL 8.3，仅供参考，不要整体套用）。
+- 原理图工程（LCEDA Pro，独立仓库）：
+  <https://github.com/Celeron1996/JLCEDA_Waveshare-ESP32-S3-Touch-LCD-1.85>
+  - 本地路径：`C:\Users\zhusl\Documents\LCEDA-Pro\projects\Waveshare-ESP32-S3-Touch-LCD-1.85-SCH`
+  - 引脚确认与修正记录：`hardware/schematic/pin_map.md`
 
 ---
 
